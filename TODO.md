@@ -1,7 +1,33 @@
 # TODO
 
 Legend: **[verified]** = reproduced with a throwaway Bevy integration test (MinimalPlugins + InputPlugin,
-driving `ButtonInput<KeyCode>`) during the 2026-12-18 review. Unmarked items come from reading the code.
+driving `ButtonInput<KeyCode>`) during the 2026-12-18 review, or on 2026-12-30 where it says so. Unmarked items come
+from reading the code.
+
+---
+
+## Priority
+
+Set 2026-12-30. The goal is that all of voxture's input goes through `inlet`, menus and editors included. Each item is
+described once, in its section; this list only gives the order. Add a regression test with each fix.
+
+1. **Small bug fixes:** 1.4 (one line), 1.11, 1.3, 1.2 with the dead zone fix, 1.1, and 1.7 with the
+   `DisableInputManager` `Default` bound.
+2. **One handler per `K`:** 1.5. Contexts build on it, and voxture's player already carries several `InputBindings<K>`.
+3. **Bevy time instead of `Instant`:** the first item of 3.3. Repeat needs a timer, and its tests need to control time.
+4. **Contexts:** the system sets, "First-class contexts" with consumption across layers, and the menu-friendly
+   conditions (repeat, stick as D-pad), all in section 2.
+5. **Axes that change action while a button is held:** section 7. It shares the consumption rules of step 4.
+6. **Release 0.8.** voxture can then move its menu, navigation and Back actions over, and stop clearing Bevy's raw input.
+7. **Hot-swapping maps and rebinding:** section 2, for a Controls tab in voxture's settings.
+
+After that:
+
+8. Edge-triggered combos and interrupts (0, 1.6).
+9. Action injection (3.1), the `InputSource`/`VirtualInput` layer (3.2, 3.4, with 1.8), then recording and replay
+   (3.3), which plays through them.
+10. Fixed timestep and networking (section 8).
+11. Performance (section 4), once tests exist to protect behaviour.
 
 ---
 
@@ -143,6 +169,13 @@ while a menu is open.
 - [ ] `HashMap` iteration order makes Unbuffered clash resolution and event order nondeterministic between runs
   ([lib.rs:672](src/lib.rs#L672)). That hurts tests, replays and AI training. See 4.2.
 
+### 1.11 A single `BevyAxisButton` ignores its press function **[verified 2026-12-30]**
+`ButtonBinding::Single` uses `v.is_pressed()` in both the first pass ([systems.rs:177](src/systems.rs#L177)) and the
+repoll ([systems.rs:342](src/systems.rs#L342)) instead of `ButtonBindingKind::apply`. So `new_custom`,
+`new_positive_only` and `new_negative_only` do nothing outside chords, combos and plus/minus pairs: any non-zero value
+is a press. With `new_custom(LeftStickY, |v| v > 0.5)` and the stick at `0.2`, the action was pressed.
+- [ ] Use `.apply(v)` in both places. Using a stick for menu navigation depends on it.
+
 ---
 
 ## 2. Feature: switching input mappings (menus / contexts)
@@ -162,6 +195,15 @@ Goal: gameplay, menu, dialog, vehicle and similar contexts, without stale presse
   - [ ] Optional **input consumption across layers**: a higher-priority context (pause overlay) consumes the inputs it
     binds, so lower contexts (gameplay) don't see them, while unbound inputs (camera look) still pass through.
     Clash resolution already does this inside one map, so extend it across maps.
+  - [ ] **Contexts must span maps with different `K`.** voxture has nine binding enums, each with its own plugin, and
+    opening the pause menu has to turn off all the gameplay ones at once. A context named per `K` can't do that, so
+    use one id or marker that maps of any `K` can share. Consumption across them also needs the per-`K` gather
+    systems to run in a defined order, highest priority first.
+  - [ ] "Consume until released" is for buttons. For axes, decide per binding: a stick that is already pushed when the
+    context changes should usually carry over at once (see section 7).
+  - The case to test against: in voxture, Escape closes the settings page and is also Back on the screen behind it.
+    One press must do only one of them. voxture clears `just_pressed` to manage this today, which doesn't work for
+    `inlet`, since it derives presses from `pressed()`.
 - [ ] **Hot-swapping maps:** `InputBindings::replace_bindings(map)`, `remove_binding(&K)`, `clear()`,
   `get_binding_mut(&K)` (marks `changed`), `iter()`/`keys()`. Today the map can only grow.
 - [ ] **Rebinding UI support:**
@@ -216,9 +258,14 @@ Recommended design: two layers.
   `bevy::platform::time::Instant`.
 - [ ] Ship a small `inlet::testing` module (behind a feature): `test_app::<K>()` (MinimalPlugins + InputPlugin + plugin),
   `press_key`/`release_key`/`set_axis` helpers, and `step(n)`.
-- [ ] **Record and replay:** an `InputRecorder<K>` that logs per-frame action states (or raw device input), and an
-  `InputScript<K>` that plays a timeline back (`[(frame, Inject)]`). Useful for regression tests, demos, bug
+- [ ] **Record and replay** (wanted, 2026-12-30): an `InputRecorder<K>` that logs per-frame action states (or raw device
+  input), and an `InputScript<K>` that plays a timeline back (`[(frame, Inject)]`). Useful for regression tests, demos, bug
   reports and imitation-learning datasets.
+  - [ ] The recorder's output is an `InputScript`, so a recording can be played without converting it, and scripts
+    written by hand and recorded ones are the same thing.
+  - [ ] Play once, a number of times, or in a loop, and stop at any point, which releases everything it held.
+  - [ ] Record the frame times too. Holds, combos and menu repeat depend on time, so a replay needs the same steps.
+  - [ ] Saving to a file needs the `serde` feature (section 2, rebinding).
 - [ ] **Observation API for agents:** `InputBindings::snapshot() -> Vec<(K, ActionSnapshot)>` (type, state, value,
   held duration), plus action introspection (list the actions and whether each is button, axis or dual axis). An agent
   can then discover the action space and read its effect without game-specific glue. Serializable with the `serde`
@@ -311,11 +358,46 @@ Per-frame allocations are the main cost. All of these are small, but they run fo
 
 ---
 
-## Suggested order
-1. Correctness quick wins: 1.4 (one line), 1.3, 1.1, 1.2 plus the dead-zone fix, 1.7 reset, the `DisableInputManager`
-   `Default` bound.
-2. Per-`K` handler (1.5) and edge-triggered combos/interrupts (0, 1.6). Add regression tests for each.
-3. Time abstraction (3.3). It unblocks deterministic tests and wasm.
-4. Action injection (3.1) and the `InputSource`/`VirtualInput` layer (3.2/3.4).
-5. Contexts (section 2), then serialization and rebinding.
-6. Performance pass (section 4) once tests exist to protect behaviour.
+## 7. Feature: axes that change action while a button is held
+
+Goal: the same axis feeds another action while a button or chord is held. Example: the left stick moves the character,
+but while LB is held it flies a drone that belongs to the character, and the character stands still.
+
+Nothing covers this today. `ButtonChord` holds only buttons and gives a press, not a value, and `AxisBinding` is
+one input or a plus/minus pair. Contexts (section 2) would switch a whole map, which is more than one stick.
+
+- [ ] **Within one map:** let an `AxisBinding` name buttons that must be held, e.g.
+  `AxisBinding::gamepad_left_stick_x().while_held(ButtonChord::new(vec![GamepadButton::LeftTrigger.into()]))` (Bevy
+  calls LB `LeftTrigger`). `Move` binds the plain stick and `MoveDrone` the held one. It must work for every kind of
+  axis: sticks, triggers, mouse motion, scroll and plus/minus pairs.
+- [ ] **Resolve it as a clash:** the held buttons plus the axis count as a longer chord, so the longest match wins, as
+  it does for buttons. LB+RB+stick then beats LB+stick.
+- [ ] **Switch at once, both ways.** Pressing or releasing LB with the stick already pushed must move the value over in
+  the same frame, with no frame where both or neither get it. The current clash state can't do this: a longer chord
+  takes over one frame late (`last_chord_len`), and with `chord_regression` off the plain binding stays suppressed
+  after LB is released, until the stick is centred. Offer "wait until centred" as an option.
+- [ ] **Resolve the stick as a whole.** `DualValueBinding` polls x and y apart, and an axis at 0 counts as not pressed.
+  Decide ownership from the held buttons, not from whether each axis is non-zero.
+- [ ] **LB with its own action** (decided 2026-12-30): the clash settings decide whether LB's own action fires, exactly as
+  for a button that is also part of a `ButtonChord`. No separate rule for axes.
+- [ ] **An action for the switch itself** (decided 2026-12-30): optionally name an action that is pressed for as long as the
+  held buttons are, whether or not the stick is moved, so systems can react to the change of control mode (show the
+  drone's HUD, move the camera). It has the usual `just_pressed`/`just_released` and `InletEvent`s. It is not part of
+  the clash, so it never suppresses another action and is never suppressed by one.
+- [ ] **Across maps:** the drone may have its own `K` (voxture has separate enums for walking and drone movement). Let a
+  held button activate a context, and have that context consume only the axes it binds, so the rest of the character's
+  controls keep working.
+- [ ] **Tests:** LB before the stick and the stick before LB, release in both orders, a longer chord, mouse motion, and
+  each clash strategy.
+
+---
+
+## 8. Feature: fixed timestep and networking
+
+From voxture's plan (its `plan/14-dependencies.md`). Not needed before its networking work.
+
+- [ ] **Fixed-tick input:** sample once per frame and let `FixedUpdate` systems consume each press exactly once per
+  tick. Read directly, `just_pressed` is missed when a frame has no tick and seen twice when it has two.
+- [ ] **Input as commands:** turn a player's action states into serializable per-player commands that a server and
+  client prediction can replay. The snapshot in 3.3 and the injection in 3.1 are most of this.
+- [ ] **Headless:** run without input devices or Bevy's `InputPlugin`, whose resources the gather system requires today.
