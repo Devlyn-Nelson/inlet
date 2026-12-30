@@ -12,6 +12,7 @@ use inlet::{
     manager::DisableInputManager,
 };
 
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 enum Game {
     First,
@@ -1294,6 +1295,7 @@ fn touch_bindings_report_press_and_current_frame_motion() {
                 ButtonBinding::from(inlet::BevyInputKind::Button(BevyButtonKind::Touch)).into(),
             )
             .with_value_binding(Game::Second, AxisBinding::touch(TouchAxis::MotionX).into())
+            .with_value_binding(Game::Third, AxisBinding::touch(TouchAxis::PositionX).into())
     };
     let enabled = app.world_mut().spawn(make_map()).id();
     let ignored = app
@@ -1325,6 +1327,8 @@ fn touch_bindings_report_press_and_current_frame_motion() {
         .write_message(gesture(TouchPhase::Moved, 22.0));
     app.update();
     assert_eq!(game(&app, enabled).get_value(&Game::Second), 10.0);
+    assert_eq!(game(&app, enabled).get_value(&Game::Third), 22.0);
+    assert_eq!(game(&app, ignored).get_value(&Game::Third), 0.0);
     app.update();
     assert_eq!(game(&app, enabled).get_value(&Game::Second), 0.0);
     app.world_mut()
@@ -1362,4 +1366,234 @@ fn max_abs_preserves_binding_order_when_a_sample_is_repolled() {
         .set_axis(GamepadAxis::LeftStickX, 0.65);
     app.update();
     assert_eq!(game(&app, entity).get_value(&Game::First), 0.65);
+}
+
+#[test]
+fn sum_clamped_and_radial_dead_zone_feed_axis_events_from_the_final_vector() {
+    use inlet::axis::{AxisAggregation, AxisEvent};
+    let mut app = app();
+    let binding = || {
+        DualValueBinding::from((
+            vec![
+                AxisBinding::gamepad_left_stick_x(),
+                AxisBinding::gamepad_right_stick_x(),
+            ],
+            vec![AxisBinding::gamepad_left_stick_y()],
+        ))
+        .with_aggregation(AxisAggregation::SumClamped)
+        .with_radial_dead_zone(0.5)
+    };
+    let entity = app
+        .world_mut()
+        .spawn((
+            VirtualInput::default(),
+            InputBindings::new()
+                .with_dual_value_binding(
+                    Game::First,
+                    binding().with_condition(AxisEvent::WhenNonZero),
+                )
+                .with_dual_value_binding(
+                    Game::Second,
+                    binding().with_condition(AxisEvent::WhenChanged),
+                )
+                .with_dual_value_binding(
+                    Game::Third,
+                    binding().with_condition(AxisEvent::WhileNonZero),
+                )
+                .with_dual_value_binding(
+                    Game::Fourth,
+                    binding().with_condition(AxisEvent::WhenZero),
+                ),
+        ))
+        .id();
+    let set_xy = |app: &mut App, x, y| {
+        let mut input = app.world_mut().get_mut::<VirtualInput>(entity).unwrap();
+        input.set_axis(GamepadAxis::LeftStickX, x);
+        input.set_axis(GamepadAxis::RightStickX, x);
+        input.set_axis(GamepadAxis::LeftStickY, y);
+    };
+    let events = |app: &mut App| {
+        event_durations(app)
+            .into_iter()
+            .map(|(kind, _)| kind)
+            .collect::<Vec<_>>()
+    };
+
+    set_xy(&mut app, 0.15, 0.3);
+    app.update();
+    assert_eq!(game(&app, entity).get_dual_value(&Game::First), Vec2::ZERO);
+    assert!(events(&mut app).is_empty());
+
+    set_xy(&mut app, 0.2, 0.4);
+    app.update();
+    assert_eq!(
+        game(&app, entity).get_dual_value(&Game::First),
+        Vec2::splat(0.4)
+    );
+    assert_eq!(events(&mut app), [Game::First, Game::Second, Game::Third]);
+
+    set_xy(&mut app, -0.8, 0.4);
+    app.update();
+    assert_eq!(
+        game(&app, entity).get_dual_value(&Game::First),
+        Vec2::new(-1.0, 0.4)
+    );
+    assert_eq!(events(&mut app), [Game::Second, Game::Third]);
+    app.update();
+    assert_eq!(events(&mut app), [Game::Third]);
+
+    set_xy(&mut app, 0.0, 0.0);
+    app.update();
+    assert_eq!(events(&mut app), [Game::Second, Game::Fourth]);
+}
+
+#[test]
+fn suppressing_events_preserves_action_edges_and_resumes_delivery_after_removal() {
+    let mut app = app();
+    let entity = app
+        .world_mut()
+        .spawn((
+            inlet::SuppressInletEvents,
+            InputBindings::new().with_action_binding(
+                Game::First,
+                (
+                    ButtonBinding::from(KeyCode::Space),
+                    ButtonEventBinding::WhenPressed,
+                )
+                    .into(),
+            ),
+        ))
+        .id();
+    key(&mut app, KeyCode::Space, true);
+    app.update();
+    assert!(game(&app, entity).just_pressed(&Game::First));
+    assert!(event_durations(&mut app).is_empty());
+    app.world_mut()
+        .entity_mut(entity)
+        .remove::<inlet::SuppressInletEvents>();
+    app.update();
+    assert!(event_durations(&mut app).is_empty());
+    key(&mut app, KeyCode::Space, false);
+    app.update();
+    key(&mut app, KeyCode::Space, true);
+    app.update();
+    assert_eq!(event_durations(&mut app), [(Game::First, Duration::ZERO)]);
+}
+
+#[cfg(feature = "serde")]
+#[test]
+fn fixed_input_commands_round_trip_and_replace_the_receivers_prior_input() {
+    use bevy::time::Fixed;
+    use inlet::{FixedInput, InputCommands, PlayerIndex, TriggerValue};
+
+    let mut app = app();
+    app.insert_resource(Time::<Fixed>::from_duration(Duration::from_millis(20)));
+    let bindings = || {
+        InputBindings::new()
+            .with_action_binding(Game::First, KeyCode::Space.into())
+            .with_dual_value_binding(Game::Second, AxisBinding::gamepad_left_stick())
+            .with_action_binding(Game::Third, KeyCode::KeyA.into())
+    };
+    let sender = app
+        .world_mut()
+        .spawn((bindings(), FixedInput::<Game>::default(), PlayerIndex(7)))
+        .id();
+    let receiver = app.world_mut().spawn(bindings()).id();
+    let movement = Vec2::new(0.4, -0.7);
+    {
+        let mut input = app
+            .world_mut()
+            .get_mut::<InputBindings<Game>>(sender)
+            .unwrap();
+        assert!(input.press(&Game::First));
+        assert!(input.set_dual_value(&Game::Second, movement));
+    }
+    app.update();
+    let commands = app
+        .world()
+        .get::<FixedInput<Game>>(sender)
+        .unwrap()
+        .commands(PlayerIndex(7), 42);
+    let data = serde_json::to_string(&commands).unwrap();
+    let restored: InputCommands<Game> = serde_json::from_str(&data).unwrap();
+    assert_eq!(restored.player, 7);
+    assert_eq!(restored.tick, 42);
+    assert_eq!(restored.actions, commands.actions);
+    assert!(
+        restored
+            .actions
+            .contains(&(Game::Second, TriggerValue::DualValue(movement)))
+    );
+
+    let mut input = app
+        .world_mut()
+        .get_mut::<InputBindings<Game>>(receiver)
+        .unwrap();
+    input.press(&Game::Third);
+    restored.apply(&mut input);
+    key(&mut app, KeyCode::KeyA, true);
+    app.update();
+    assert!(game(&app, receiver).just_pressed(&Game::First));
+    assert_eq!(game(&app, receiver).get_dual_value(&Game::Second), movement);
+    assert!(game(&app, receiver).released(&Game::Third));
+
+    let mut release = restored;
+    release.actions.clear();
+    release.apply(
+        &mut app
+            .world_mut()
+            .get_mut::<InputBindings<Game>>(receiver)
+            .unwrap(),
+    );
+    app.update();
+    assert!(game(&app, receiver).just_released(&Game::First));
+    assert_eq!(
+        game(&app, receiver).get_dual_value(&Game::Second),
+        Vec2::ZERO
+    );
+}
+
+#[cfg(feature = "testing")]
+#[test]
+fn test_harness_samples_buttons_and_captures_a_virtual_axis_for_one_source() {
+    use inlet::{BevyInputKind, InputCapture, testing};
+    let mut app = testing::test_app::<Game>();
+    let entity = app
+        .world_mut()
+        .spawn(
+            InputBindings::new()
+                .with_action_binding(Game::First, KeyCode::Space.into())
+                .with_value_binding(Game::Second, AxisBinding::gamepad_left_trigger().into()),
+        )
+        .id();
+
+    testing::press_key(&mut app, KeyCode::Space);
+    testing::step(&mut app, 1);
+    assert!(game(&app, entity).just_pressed(&Game::First));
+    testing::release_key(&mut app, KeyCode::Space);
+    testing::step(&mut app, 1);
+    assert!(game(&app, entity).just_released(&Game::First));
+
+    app.world_mut()
+        .entity_mut(entity)
+        .insert(InputSource::VIRTUAL_ONLY);
+    testing::set_axis(&mut app, entity, GamepadAxis::LeftZ, 0.8);
+    app.world_mut()
+        .resource_mut::<InputCapture>()
+        .begin_for(entity, 0.5);
+    testing::step(&mut app, 1);
+    assert_eq!(game(&app, entity).get_value(&Game::Second), 0.8);
+    testing::press_key(&mut app, KeyCode::Space);
+    testing::step(&mut app, 1);
+    assert!(app.world().resource::<InputCapture>().is_waiting());
+    assert!(!game(&app, entity).pressed(&Game::First));
+
+    testing::set_axis(&mut app, entity, GamepadAxis::LeftZ, 0.3);
+    testing::step(&mut app, 1);
+    testing::set_axis(&mut app, entity, GamepadAxis::LeftZ, 0.7);
+    testing::step(&mut app, 1);
+    assert_eq!(
+        app.world_mut().resource_mut::<InputCapture>().take(),
+        Some(BevyInputKind::from(GamepadAxis::LeftZ)),
+    );
 }

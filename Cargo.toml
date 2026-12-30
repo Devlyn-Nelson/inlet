@@ -37,3 +37,7 @@ required-features = ["examples"]
 
 [dev-dependencies]
 serde_json = "1"
+
+[[example]]
+name = "zombies"
+required-features = ["examples"]

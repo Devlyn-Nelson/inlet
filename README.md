@@ -108,4 +108,40 @@ Run `cargo run --features examples --example visualizer` to compare chords
 and combos with A, S, D, and F. F1 through F4 change the clash strategy,
 chord regression, combo interruption, and combo progression settings.
 
+Run `cargo run --features examples --example zombies` for a third-person arena.
+Move with WASD or the left stick and aim with the mouse or right stick.
+Tap Space or the south button for a jump, hold it for one second for a high
+jump, and tap it again in the air for a double jump. Press Jump within
+350 ms of a successful dash for a diagonal jump.
+
+Left Shift toggles sprint and dashes when ready. On a controller, click
+the left stick to toggle sprint or press East to dash. Shoot with left
+click, Right Shift, or the right trigger. Hold right click or the left
+trigger to zoom. Enter or Start restarts the arena.
+
+The horde starts at one. Each kill brings in a replacement beyond the fog.
+When kills reach the current horde size, the horde grows by one and the kill
+counter resets. Press Escape or Select to pause and view the horde cheats.
+Enter either code with the arrow keys or D-pad, with at most 900 ms
+between presses.
+
+- More zombies — ↑ ↑ → ↓ ← ↓ → ↑
+- Fewer zombies — ↓ ↓ ← ↑ → ↑ ← ↓
+
+Hold Q or LB to launch and fly the scout. WASD and the left stick steer the
+scout while the camera follows it. Releasing the last held scout button
+detonates it, killing zombies within 4.5 units and crediting the kills toward
+the wave. The scout stays within 22 units of the player.
+
+From the pause screen, press Tab or West to open Controls. Navigate with
+the arrow keys, D-pad, or left stick. Hold a direction to repeat. Press
+Enter or South to capture a new primary button for the selected action.
+Backspace or North restores the default. Alternate bindings stay available.
+
+Press F9 to start and save a movement recording and F10 to play the ghost
+from the recorded starting position. A take lasts up to 30 seconds.
+Pausing saves the current take, clears any playing ghost, and dismisses
+the scout. The ghost replays movement and jumping and leaves live combat
+to the player.
+
 <!-- cargo-rdme end -->

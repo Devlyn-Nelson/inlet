@@ -238,6 +238,10 @@ Goal: gameplay, menu, dialog, vehicle and similar contexts, without stale presse
     (skipped by serde).
   - [x] Glyph/label helpers: `InputBinding::input_kinds()` exists; add a stable `Display` for `BevyInputKind` so UIs
     can show "Press [Space]".
+  - [ ] **Last device used** (wanted by voxture, 2026-12-30): a resource that says whether keyboard and mouse, a gamepad (and which
+    one) or touch gave input last, and that changes only when the kind or the gamepad does. A UI can then show the glyphs for it. Stick drift,
+    small mouse motion and injected or replayed input must not switch it, so axes need a threshold. Add a way to
+    get an action's bindings for one device.
 - [x] **Menu-friendly conditions:** key repeat / auto-repeat for navigation (`RepeatAfter { delay, rate }`). Holding
   down on the d-pad or stick should step through a list. Add a stick-as-d-pad helper with hysteresis
   (press at 0.5, release at 0.3).
