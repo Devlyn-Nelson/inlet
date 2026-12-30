@@ -83,6 +83,13 @@ Use `get_binding_mut`, `replace_bindings`, and `conflicts` on
 `serde` feature serializes built-in bindings and scripts. Function-pointer
 variants require application code and are skipped by serde.
 
+Use `LastInputDevice` for input prompts.
+Call `last.for_player(player_index)` for a specific player or `last.get()`
+for prompts shared by the whole app. Pass `device.kind()` to
+`InputBindings::input_kinds_for_device` to get the current inputs for an
+action. A gamepad device also identifies its Bevy entity. The player's
+`InputSource` determines which devices can update their prompts.
+
 ### Testing and simulation
 
 `InputSource` selects devices for an entity. `AutoAssignGamepad`
@@ -99,16 +106,15 @@ The `testing` feature provides a small Bevy test harness.
 
 ### Examples
 
-Run the movement and zoom demo with
-`cargo run --features examples --example simple`. It supports WASD or
-gamepad movement, Space or the south button to jump, and scroll or triggers
-to zoom.
+From a repository checkout, run `cargo demo simple` for the movement and zoom
+demo. It supports WASD or gamepad movement, Space or the south button to jump,
+and scroll or triggers to zoom.
 
-Run `cargo run --features examples --example visualizer` to compare chords
+Run `cargo demo visualizer` to compare chords
 and combos with A, S, D, and F. F1 through F4 change the clash strategy,
 chord regression, combo interruption, and combo progression settings.
 
-Run `cargo run --features examples --example zombies` for a third-person arena.
+Run `cargo demo zombies` for a third-person arena.
 Move with WASD or the left stick and aim with the mouse or right stick.
 Tap Space or the south button for a jump, hold it for one second for a high
 jump, and tap it again in the air for a double jump. Press Jump within

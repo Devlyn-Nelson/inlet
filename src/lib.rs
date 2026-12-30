@@ -79,6 +79,13 @@
 //! `serde` feature serializes built-in bindings and scripts. Function-pointer
 //! variants require application code and are skipped by serde.
 //!
+//! Use [`LastInputDevice`] for input prompts.
+//! Call `last.for_player(player_index)` for a specific player or `last.get()`
+//! for prompts shared by the whole app. Pass `device.kind()` to
+//! [`InputBindings::input_kinds_for_device`] to get the current inputs for an
+//! action. A gamepad device also identifies its Bevy entity. The player's
+//! `InputSource` determines which devices can update their prompts.
+//!
 //! ## Testing and simulation
 //!
 //! [`InputSource`] selects devices for an entity. [`AutoAssignGamepad`]
@@ -95,16 +102,15 @@
 //!
 //! ## Examples
 //!
-//! Run the movement and zoom demo with
-//! `cargo run --features examples --example simple`. It supports WASD or
-//! gamepad movement, Space or the south button to jump, and scroll or triggers
-//! to zoom.
+//! From a repository checkout, run `cargo demo simple` for the movement and zoom
+//! demo. It supports WASD or gamepad movement, Space or the south button to jump,
+//! and scroll or triggers to zoom.
 //!
-//! Run `cargo run --features examples --example visualizer` to compare chords
+//! Run `cargo demo visualizer` to compare chords
 //! and combos with A, S, D, and F. F1 through F4 change the clash strategy,
 //! chord regression, combo interruption, and combo progression settings.
 //!
-//! Run `cargo run --features examples --example zombies` for a third-person arena.
+//! Run `cargo demo zombies` for a third-person arena.
 //! Move with WASD or the left stick and aim with the mouse or right stick.
 //! Tap Space or the south button for a jump, hold it for one second for a high
 //! jump, and tap it again in the air for a double jump. Press Jump within
@@ -150,6 +156,8 @@ mod devices;
 pub use devices::{
     AutoAssignGamepad, GamepadSelection, InletDeviceLost, InputSource, TouchAxis, VirtualInput,
 };
+mod last_device;
+pub use last_device::{InputDevice, InputDeviceKind, LastInputDevice};
 mod fixed;
 pub use fixed::{FixedInletSystems, FixedInput, InputCommands};
 mod injection;
@@ -654,6 +662,22 @@ where
 
     pub fn keys(&self) -> impl ExactSizeIterator<Item = &K> {
         self.bindings.keys()
+    }
+
+    /// Returns the inputs of one device family for this action, in binding order.
+    ///
+    /// A mixed-device chord contributes only the inputs from the requested
+    /// family. Repeated inputs in combos are preserved. Gamepad bindings are
+    /// shared by all gamepads and can be filtered with [`InputDeviceKind::Gamepad`].
+    pub fn input_kinds_for_device(
+        &self,
+        action: &K,
+        device: InputDeviceKind,
+    ) -> impl Iterator<Item = BevyInputKind> {
+        self.get_binding(action)
+            .into_iter()
+            .flat_map(InputBinding::input_kinds)
+            .filter(move |kind| kind.device_kind() == device)
     }
 
     /// Lists inputs mapped to more than one action, in map order.

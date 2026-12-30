@@ -7,8 +7,8 @@ use bevy::{
 };
 
 use crate::{
-    BevyAxisKind, BevyButtonKind, BevyInputKind, GamepadSelection, InputSource, VirtualInput,
-    axis::MouseAxis, devices::Devices,
+    BevyAxisKind, BevyButtonKind, BevyInputKind, InputSource, VirtualInput, axis::MouseAxis,
+    devices::Devices,
 };
 
 #[derive(Default, Resource)]
@@ -93,9 +93,7 @@ pub(crate) fn capture_input(
         inputs.insert(BevyInputKind::Button(BevyButtonKind::Touch));
     }
     for (entity, pad) in &devices.gamepads {
-        if matches!(source.gamepads, GamepadSelection::All)
-            || source.gamepads == GamepadSelection::One(entity)
-        {
+        if source.gamepads.includes(entity) {
             inputs.extend(pad.get_pressed().copied().map(BevyInputKind::from));
             inputs.extend(pad.get_analog_axes().map(|axis| {
                 BevyInputKind::Axis(match *axis {

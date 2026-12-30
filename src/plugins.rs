@@ -17,6 +17,7 @@ use crate::{
     context::{ContextClaims, InputStage},
     devices::{Devices, TouchFrame, assign_gamepads, sample_touch},
     fixed,
+    last_device::{LastInputDevice, track_last_device},
     manager::{DisableInputManager, InputHandler},
     rebinding::capture_input,
     systems::system_gather_button_inputs,
@@ -37,6 +38,7 @@ where
             app.init_resource::<ActiveContexts>()
                 .init_resource::<ContextClaims>()
                 .init_resource::<InputCapture>()
+                .init_resource::<LastInputDevice>()
                 .init_resource::<TouchFrame>()
                 .add_message::<InletDeviceLost>()
                 .configure_sets(
@@ -55,6 +57,7 @@ where
                     PreUpdate,
                     (
                         ContextClaims::begin,
+                        track_last_device.after(assign_gamepads),
                         ((assign_gamepads, sample_touch), capture_input).chain(),
                     )
                         .in_set(InputStage::Begin),

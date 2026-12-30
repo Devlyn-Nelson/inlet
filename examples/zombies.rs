@@ -1,4 +1,4 @@
-//! Third-person zombie arena. Run with `cargo run --features examples --example zombies`.
+//! Third-person zombie arena. Run with `cargo demo zombies`.
 
 #[path = "zombies/game.rs"]
 mod game;

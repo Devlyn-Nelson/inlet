@@ -24,6 +24,16 @@ pub enum GamepadSelection {
     None,
 }
 
+impl GamepadSelection {
+    pub(crate) fn includes(self, entity: Entity) -> bool {
+        match self {
+            Self::All => true,
+            Self::One(selected) => selected == entity,
+            Self::None => false,
+        }
+    }
+}
+
 /// Devices available to all input maps on the entity.
 #[derive(Clone, Copy, Component, Debug)]
 pub struct InputSource {
@@ -150,11 +160,7 @@ impl Devices<'_, '_> {
         let gamepads = || {
             self.gamepads
                 .iter()
-                .filter_map(|(entity, pad)| match source.gamepads {
-                    GamepadSelection::All => Some(pad),
-                    GamepadSelection::One(selected) if selected == entity => Some(pad),
-                    _ => None,
-                })
+                .filter_map(|(entity, pad)| source.gamepads.includes(entity).then_some(pad))
         };
         match kind {
             BevyInputKind::Button(kind) => InputValue::Pressed(match kind {
