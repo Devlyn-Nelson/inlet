@@ -1,5 +1,5 @@
 //! Axis Like related types.
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use bevy::{
     input::{
@@ -7,53 +7,73 @@ use bevy::{
         keyboard::KeyCode,
     },
     math::Vec2,
+    prelude::Reflect,
 };
 
 use crate::{
     BevyInputKind,
-    button::{ActionableState, ButtonBindingKind, ButtonState},
+    button::{ActionableState, ButtonBindingKind, ButtonChord, ButtonState},
 };
 
 /// Allows you to customize the behavior of an axis.
 #[allow(unpredictable_function_pointer_comparisons)]
-#[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Debug, Clone, PartialEq, Reflect)]
+#[reflect(opaque)]
 pub enum AxisModifier {
+    Invert,
+    PositiveOnly,
+    NegativeOnly,
+    Sensitivity(f32),
+    DeadZone(f32),
+    Window(f32, f32),
+    Add(f32),
+    #[cfg_attr(feature = "serde", serde(skip))]
     Simple(fn(f32) -> f32),
     /// the f32 stored will get passed into the second param of your function.
+    #[cfg_attr(feature = "serde", serde(skip))]
     Configurable(fn(f32, f32) -> f32, f32),
     /// the f32's stored will get passed into the second and third param of your function.
+    #[cfg_attr(feature = "serde", serde(skip))]
     DoubleConfigurable(fn(f32, f32, f32) -> f32, f32, f32),
 }
 
 impl AxisModifier {
-    pub fn do_thing(&self, val: f32) -> f32 {
+    pub fn apply(&self, val: f32) -> f32 {
         match self {
+            Self::Invert => axis_mod_invert(val),
+            Self::PositiveOnly => axis_mod_positive_only(val),
+            Self::NegativeOnly => axis_mod_negative_only(val),
+            Self::Sensitivity(config) => axis_mod_sensitivity(val, *config),
+            Self::DeadZone(config) => axis_mod_dead_zone(val, *config),
+            Self::Window(min, max) => axis_mod_window(val, *min, *max),
+            Self::Add(config) => axis_mod_add(val, *config),
             AxisModifier::Simple(f) => f(val),
             AxisModifier::Configurable(f, config) => f(val, *config),
             AxisModifier::DoubleConfigurable(f, config, two) => f(val, *config, *two),
         }
     }
     /// A modifier that inverts the sign of the input.
-    pub const INVERT: Self = Self::Simple(axis_mod_invert);
+    pub const INVERT: Self = Self::Invert;
     /// A modifier that returns the input if it is positive but 0 when negative.
-    pub const POSITIVE_ONLY: Self = Self::Simple(axis_mod_positive_only);
+    pub const POSITIVE_ONLY: Self = Self::PositiveOnly;
     /// A modifier that returns the input if it is negative but 0 when positive.
-    pub const NEGATIVE_ONLY: Self = Self::Simple(axis_mod_negative_only);
+    pub const NEGATIVE_ONLY: Self = Self::NegativeOnly;
     /// Returns a Modifier that multiplies the input by `config`.
     pub fn sensitivity(config: f32) -> Self {
-        Self::Configurable(axis_mod_sensitivity, config)
+        Self::Sensitivity(config)
     }
-    /// Returns a Modifier that returns 0. if the input is less than `config`.
+    /// Returns a Modifier that returns 0. if the absolute value of the input is less than `config`.
     pub fn dead_zone(config: f32) -> Self {
-        Self::Configurable(axis_mod_dead_zone, config)
+        Self::DeadZone(config)
     }
     /// Returns a Modifier that returns 0. if the value is not `one <= input <= two`.
     pub fn window(one: f32, two: f32) -> Self {
-        Self::DoubleConfigurable(axis_mod_window, one, two)
+        Self::Window(one, two)
     }
     /// Returns a Modifier that adds `config` to the input.
     pub fn add(config: f32) -> Self {
-        Self::Configurable(axis_mod_add, config)
+        Self::Add(config)
     }
 }
 
@@ -74,7 +94,7 @@ pub fn axis_mod_sensitivity(value: f32, config: f32) -> f32 {
 }
 
 pub fn axis_mod_dead_zone(value: f32, config: f32) -> f32 {
-    if value < config { 0. } else { value }
+    if value.abs() < config { 0. } else { value }
 }
 
 pub fn axis_mod_window(value: f32, one: f32, two: f32) -> f32 {
@@ -91,13 +111,20 @@ pub fn axis_mod_add(value: f32, config: f32) -> f32 {
 
 impl Eq for AxisModifier {}
 
-/// Represents mouse changes in the range [-1.0, 1.0].
+fn apply_modifiers(stack: &[AxisModifier], value: f32) -> f32 {
+    stack
+        .iter()
+        .fold(value, |value, modifier| modifier.apply(value))
+}
+
+/// Raw per-frame mouse motion or scroll deltas.
 ///
 /// ## Usage
 ///
 /// This is used to determine which axis has changed its value when receiving a
 /// mouse axis event.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Reflect)]
 pub enum MouseAxis {
     MotionX,
     MotionY,
@@ -107,7 +134,8 @@ pub enum MouseAxis {
 
 /// A Binding to a [`BevyInputKind`] that will be used as an axis, or binding to 2
 /// [`ButtonBindingKind`] that simulate an axis using to button-likes.
-#[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Debug, Clone, PartialEq, Reflect)]
 pub enum AxisBindingKind {
     Single(BevyInputKind),
     Buttons {
@@ -276,33 +304,79 @@ impl From<(BevyInputKind, BevyInputKind)> for AxisBindingKind {
 /// # Modifier Stack
 ///
 /// A list of functions that output values from the axis will go through sequentially when gathered.
-#[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Debug, Clone, PartialEq, Reflect)]
 pub struct AxisBinding {
     kind: AxisBindingKind,
     mod_stack: Vec<AxisModifier>,
+    pub(crate) guard: Option<ButtonChord>,
+    pub(crate) wait_until_centered: bool,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub(crate) wait_on_activation: bool,
 }
 impl AxisBinding {
-    /// Returns all possible [`BevyInputKind`] that are associated with this input.
+    /// Returns the axis inputs and any buttons required to route them.
     pub fn input_kinds(&self) -> Vec<BevyInputKind> {
-        let mut out = Vec::default();
-        match &self.kind {
-            AxisBindingKind::Buttons { plus, minus } => {
-                if let Some(p) = plus {
-                    out.push(p.kind());
-                }
-                if let Some(m) = minus {
-                    out.push(m.kind());
-                }
-            }
-            AxisBindingKind::Single(bevy_input_kind) => out.push(*bevy_input_kind),
-        }
-        out
+        self.axis_kinds()
+            .chain(
+                self.guard
+                    .iter()
+                    .flat_map(|guard| guard.kinds().iter().cloned()),
+            )
+            .collect()
     }
+
+    pub(crate) fn axis_kinds(&self) -> impl Iterator<Item = BevyInputKind> + '_ {
+        let kinds = match &self.kind {
+            AxisBindingKind::Buttons { plus, minus } => [
+                plus.as_ref().map(ButtonBindingKind::kind),
+                minus.as_ref().map(ButtonBindingKind::kind),
+            ],
+            AxisBindingKind::Single(kind) => [Some(kind.clone()), None],
+        };
+        kinds.into_iter().flatten()
+    }
+
+    pub(crate) fn button_predicates(&self) -> impl Iterator<Item = &ButtonBindingKind> {
+        let buttons = match &self.kind {
+            AxisBindingKind::Buttons { plus, minus } => [plus.as_ref(), minus.as_ref()],
+            AxisBindingKind::Single(_) => [None, None],
+        };
+        buttons
+            .into_iter()
+            .flatten()
+            .chain(self.guard.iter().flat_map(|guard| guard.bindings()))
+    }
+
+    /// Routes the axis to this binding while every button in the chord is held.
+    pub fn while_held(mut self, chord: ButtonChord) -> Self {
+        self.guard = Some(chord);
+        self
+    }
+
+    /// Waits for neutral after the map is enabled or a higher context stops
+    /// consuming this axis. Applies a 0.3 neutral threshold to analog inputs.
+    pub fn wait_for_neutral_on_activation(mut self) -> Self {
+        self.wait_on_activation = true;
+        self
+    }
+
+    /// After switching away, suppresses the displaced axis until it returns to
+    /// neutral. An analog axis is considered neutral within 0.3 of its centre.
+    pub fn wait_until_centered(mut self) -> Self {
+        self.wait_until_centered = true;
+        self
+    }
+
     /// Returns a slice of all modifiers in this binding.
     pub fn mods(&self) -> &[AxisModifier] {
         &self.mod_stack
     }
     /// Builder style function for inserting output modifiers into this binding.
+    pub(crate) fn apply(&self, value: f32) -> f32 {
+        apply_modifiers(&self.mod_stack, value)
+    }
+
     pub fn with_modifier(mut self, m: AxisModifier) -> Self {
         self.mod_stack.push(m);
         self
@@ -407,9 +481,30 @@ impl AxisBinding {
         let kind: AxisBindingKind = axis.into();
         kind.into()
     }
+    /// Binds a raw touch coordinate or delta.
+    pub fn touch(axis: crate::TouchAxis) -> Self {
+        AxisBindingKind::Single(axis.into()).into()
+    }
+
+    pub fn gamepad_left_trigger() -> Self {
+        Self::gamepad_axis(GamepadAxis::LeftZ)
+    }
+
+    pub fn gamepad_right_trigger() -> Self {
+        Self::gamepad_axis(GamepadAxis::RightZ)
+    }
+
+    pub fn gamepad_left_stick() -> DualValueBinding {
+        (Self::gamepad_left_stick_x(), Self::gamepad_left_stick_y()).into()
+    }
+
+    pub fn gamepad_right_stick() -> DualValueBinding {
+        (Self::gamepad_right_stick_x(), Self::gamepad_right_stick_y()).into()
+    }
+
     /// Builder style function that inserts a invert modifier to the modifier stack.
     pub fn invert(self) -> Self {
-        self.with_modifier(AxisModifier::INVERT.clone())
+        self.with_modifier(AxisModifier::INVERT)
     }
 }
 
@@ -436,6 +531,9 @@ impl From<AxisBindingKind> for AxisBinding {
         Self {
             kind: value,
             mod_stack: vec![],
+            guard: None,
+            wait_until_centered: false,
+            wait_on_activation: false,
         }
     }
 }
@@ -450,13 +548,55 @@ impl From<(BevyInputKind, BevyInputKind)> for AxisBinding {
     }
 }
 
+/// How multiple nonzero samples for one axis are combined.
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, Copy, Debug, Default, Reflect)]
+pub enum AxisAggregation {
+    #[default]
+    Average,
+    /// Selects the strongest sample. Ties preserve binding order.
+    MaxAbs,
+    SumClamped,
+}
+
+/// Common event conditions for scalar and dual-axis bindings.
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, Copy, Debug, Default, Reflect)]
+#[reflect(opaque)]
+pub enum AxisEvent<T: Clone + Send + Sync + 'static> {
+    #[default]
+    None,
+    WhenNonZero,
+    WhenZero,
+    WhenChanged,
+    WhileNonZero,
+    #[cfg_attr(feature = "serde", serde(skip))]
+    Custom(fn(T) -> bool),
+}
+
+impl<T: Copy + Default + PartialEq + Send + Sync + 'static> AxisEvent<T> {
+    fn fires(self, previous: T, current: T) -> bool {
+        let zero = T::default();
+        match self {
+            Self::None => false,
+            Self::WhenNonZero => previous == zero && current != zero,
+            Self::WhenZero => previous != zero && current == zero,
+            Self::WhenChanged => previous != current,
+            Self::WhileNonZero => current != zero,
+            Self::Custom(predicate) => predicate(current),
+        }
+    }
+}
+
 /// The state of a [`ValueBinding`]. Mostly used to easily convert axis-like states to a button like state.
+#[derive(Debug, Default)]
 pub struct ValueState {
     pub(crate) previous: f32,
     /// The last value feed into this binding.
     pub(crate) current: f32,
     /// Last instant that the value transitioned from zero to a non-zero value or a non-zero value to zero.
-    pub(crate) last_transition: Instant,
+    pub(crate) last_transition: Duration,
+    pub(crate) sampled_at: Duration,
 }
 
 impl ValueState {
@@ -464,20 +604,14 @@ impl ValueState {
     #[inline]
     pub fn action_state(&self) -> ButtonState {
         ButtonState {
-            kind: if self.pressed() {
-                if self.previous == 0. {
-                    ActionableState::JustPressed
-                } else {
-                    ActionableState::Pressed
-                }
-            } else {
-                if self.previous == 0. {
-                    ActionableState::Released
-                } else {
-                    ActionableState::JustReleased
-                }
+            kind: match (crate::value_to_press(self.previous), self.pressed()) {
+                (false, true) => ActionableState::JustPressed,
+                (true, true) => ActionableState::Pressed,
+                (true, false) => ActionableState::JustReleased,
+                (false, false) => ActionableState::Released,
             },
             start: self.last_transition,
+            sampled_at: self.sampled_at,
         }
     }
     /// Most recent value passed into [`Self::feed`].
@@ -495,66 +629,57 @@ impl ValueState {
     /// - A non-zero value to 0.
     #[inline]
     pub fn elapsed_last_transition(&self) -> Duration {
-        self.last_transition.elapsed()
+        self.sampled_at.saturating_sub(self.last_transition)
     }
-    /// Returns the [`Instant`] from the last time the internal state transitioned from:
+    /// Returns the [`Duration`] timestamp of the last time the internal state transitioned from:
     /// - 0 to a non-zero value.
     /// - A non-zero value to 0.
-    pub fn last_transition(&self) -> Instant {
+    pub fn last_transition(&self) -> Duration {
         self.last_transition
     }
-    /// Returns `true` if [`Self::current`] would return a zero non-zero value and [`Self::current`] would return zero.
+    /// Returns true on the update when the value becomes nonzero.
     #[inline]
     pub fn just_pressed(&self) -> bool {
-        self.previous == 0. && self.current != 0.
+        !crate::value_to_press(self.previous) && self.pressed()
     }
-    /// Returns `true` if [`Self::current`] would return a zero non-zero value.
+    /// Returns true while the value is nonzero.
     #[inline]
     pub fn pressed(&self) -> bool {
-        self.current != 0.
+        crate::value_to_press(self.current)
     }
     /// Returns `true` if the internal state has been a non-zero value for `duration`, otherwise `false`.
     pub fn held_for(&self, duration: &Duration) -> bool {
-        self.pressed() && self.last_transition.elapsed() >= *duration
+        self.pressed() && self.sampled_at.saturating_sub(self.last_transition) >= *duration
     }
     /// Returns `true` if the internal state has been a non-zero value for at least `start` but less than `stop`.
     pub fn held_range(&self, start: &Duration, stop: &Duration) -> bool {
-        let elapsed = self.last_transition.elapsed();
+        let elapsed = self.sampled_at.saturating_sub(self.last_transition);
         self.pressed() && elapsed >= *start && elapsed < *stop
     }
     /// Returns time elapsed for the internal state being a non-zero value state or `None`.
     pub fn try_get_held_duration(&self) -> Option<Duration> {
         if self.pressed() {
-            Some(self.last_transition.elapsed())
+            Some(self.sampled_at.saturating_sub(self.last_transition))
         } else {
             None
         }
     }
-    /// Returns `true` if [`Self::current`] would return zero and [`Self::current`] would return a non-zero value.
+    /// Returns true on the update when the value returns to zero.
     pub fn just_released(&self) -> bool {
-        self.previous != 0. && self.current == 0.
+        crate::value_to_press(self.previous) && self.released()
     }
     /// Returns `true` if [`Self::current`] would return zero.
     pub fn released(&self) -> bool {
-        self.current == 0.
+        !self.pressed()
     }
     /// `value` will feed the internal current state and update necessary values.
-    pub fn feed(&mut self, value: f32) {
-        if (self.current == 0. && value != 0.) || (self.current != 0. && value == 0.) {
-            self.last_transition = Instant::now();
+    pub fn feed(&mut self, value: f32, now: Duration) {
+        self.sampled_at = now;
+        if self.pressed() != crate::value_to_press(value) {
+            self.last_transition = now;
         }
         self.previous = self.current;
         self.current = value;
-    }
-}
-
-impl Default for ValueState {
-    fn default() -> Self {
-        Self {
-            previous: 0.,
-            current: 0.,
-            last_transition: Instant::now(),
-        }
     }
 }
 
@@ -572,15 +697,28 @@ impl Default for ValueState {
 /// This stores a function that gets called when the internal state is feed a value. The functions that is a `f32`
 /// value from the axis and returns an [`Option<T>`]. If returned option is `Some` the value will be sent as
 /// a [`Message`](bevy::prelude::Message).
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Debug, Reflect)]
 pub struct ValueBinding {
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub(crate) aggregation: AxisAggregation,
     pub(crate) bindings: Vec<AxisBinding>,
     pub(crate) mod_stack: Vec<AxisModifier>,
-    pub(crate) event_trigger: fn(f32) -> bool,
+    pub(crate) event_trigger: AxisEvent<f32>,
+    #[cfg_attr(feature = "serde", serde(skip))]
+    #[reflect(ignore)]
     pub(crate) state: ValueState,
+    #[cfg_attr(feature = "serde", serde(skip))]
+    #[reflect(ignore)]
     pub(crate) mock: Option<f32>,
 }
 
 impl ValueBinding {
+    pub fn with_aggregation(mut self, aggregation: AxisAggregation) -> Self {
+        self.aggregation = aggregation;
+        self
+    }
+
     /// Returns all possible [`BevyInputKind`] that are associated with this input.
     pub fn input_kinds(&self) -> Vec<BevyInputKind> {
         let mut out = Vec::default();
@@ -593,10 +731,10 @@ impl ValueBinding {
     pub fn state(&self) -> &ValueState {
         &self.state
     }
-    /// Returns the [`Instant`] from the last time the internal state transitioned from:
+    /// Returns the [`Duration`] timestamp of the last time the internal state transitioned from:
     /// - 0 to a non-zero value.
     /// - A non-zero value to 0.
-    pub fn last_transition(&self) -> Instant {
+    pub fn last_transition(&self) -> Duration {
         self.state.last_transition
     }
     /// Most recent axis value feed into internal state.
@@ -612,10 +750,21 @@ impl ValueBinding {
     /// Feeds the internal state a new value.
     ///
     /// This is what the `inlet` system calls to update the state of a binding. You shouldn't need to call this.
-    pub fn feed(&mut self, value: f32) -> Option<Duration> {
-        self.state.feed(value);
-        if (self.event_trigger)(self.value()) {
-            Some(self.state.last_transition.elapsed())
+    pub fn feed(&mut self, value: f32, now: Duration) -> Option<Duration> {
+        self.feed_resolved(self.modify(value), now)
+    }
+
+    pub(crate) fn modify(&self, value: f32) -> f32 {
+        apply_modifiers(&self.mod_stack, value)
+    }
+
+    pub(crate) fn feed_resolved(&mut self, value: f32, now: Duration) -> Option<Duration> {
+        self.state.feed(value, now);
+        if self
+            .event_trigger
+            .fires(self.state.previous(), self.value())
+        {
+            Some(self.state.elapsed_last_transition())
         } else {
             None
         }
@@ -628,7 +777,8 @@ impl ValueBinding {
         Self {
             bindings,
             mod_stack,
-            event_trigger,
+            aggregation: AxisAggregation::default(),
+            event_trigger: AxisEvent::Custom(event_trigger),
             state: ValueState::default(),
             mock: None,
         }
@@ -637,7 +787,8 @@ impl ValueBinding {
         Self {
             bindings,
             mod_stack: vec![],
-            event_trigger: no_event,
+            aggregation: AxisAggregation::default(),
+            event_trigger: AxisEvent::None,
             state: ValueState::default(),
             mock: None,
         }
@@ -646,13 +797,19 @@ impl ValueBinding {
         Self {
             bindings: vec![binding],
             mod_stack: vec![],
-            event_trigger: no_event,
+            aggregation: AxisAggregation::default(),
+            event_trigger: AxisEvent::None,
             state: ValueState::default(),
             mock: None,
         }
     }
+    pub fn with_condition(mut self, condition: AxisEvent<f32>) -> Self {
+        self.event_trigger = condition;
+        self
+    }
+
     pub fn with_event(mut self, event_trigger: fn(f32) -> bool) -> Self {
-        self.event_trigger = event_trigger;
+        self.event_trigger = AxisEvent::Custom(event_trigger);
         self
     }
     pub fn with_modifier(mut self, modifier: AxisModifier) -> Self {
@@ -697,22 +854,63 @@ impl From<Vec<AxisBinding>> for ValueBinding {
     }
 }
 
-fn no_event(_: f32) -> bool {
-    false
-}
-
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Debug, Reflect)]
 pub struct DualValueBinding {
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub(crate) aggregation: AxisAggregation,
+    #[cfg_attr(feature = "serde", serde(default))]
+    radial_dead_zone: Option<f32>,
+    #[cfg_attr(feature = "serde", serde(skip))]
+    #[reflect(ignore)]
+    pub(crate) state: ValueState,
     pub(crate) x_bindings: Vec<AxisBinding>,
     pub(crate) x_mod_stack: Vec<AxisModifier>,
     pub(crate) y_bindings: Vec<AxisBinding>,
     pub(crate) y_mod_stack: Vec<AxisModifier>,
-    pub(crate) event_trigger: fn(Vec2) -> bool,
+    pub(crate) event_trigger: AxisEvent<Vec2>,
+    #[cfg_attr(feature = "serde", serde(skip))]
+    #[reflect(ignore)]
     pub(crate) x_state: ValueState,
+    #[cfg_attr(feature = "serde", serde(skip))]
+    #[reflect(ignore)]
     pub(crate) y_state: ValueState,
+    #[cfg_attr(feature = "serde", serde(skip))]
+    #[reflect(ignore)]
     pub(crate) x_mock: Option<f32>,
+    #[cfg_attr(feature = "serde", serde(skip))]
+    #[reflect(ignore)]
     pub(crate) y_mock: Option<f32>,
 }
 impl DualValueBinding {
+    pub fn with_aggregation(mut self, aggregation: AxisAggregation) -> Self {
+        self.aggregation = aggregation;
+        self
+    }
+
+    /// Sets the minimum length of the final vector. Smaller vectors return zero.
+    pub fn with_radial_dead_zone(mut self, minimum: f32) -> Self {
+        self.radial_dead_zone = Some(minimum);
+        self
+    }
+
+    /// Routes both axes as a pair while the chord is held.
+    pub fn while_held(mut self, chord: ButtonChord) -> Self {
+        for axis in self.x_bindings.iter_mut().chain(&mut self.y_bindings) {
+            axis.guard = Some(chord.clone());
+        }
+        self
+    }
+
+    /// Requires both routed axes to return to neutral before the previous
+    /// mapping regains control.
+    pub fn wait_until_centered(mut self) -> Self {
+        for axis in self.x_bindings.iter_mut().chain(&mut self.y_bindings) {
+            axis.wait_until_centered = true;
+        }
+        self
+    }
+
     /// Returns all possible [`BevyInputKind`] that are associated with this input.
     pub fn input_kinds(&self) -> Vec<BevyInputKind> {
         let mut out = Vec::default();
@@ -724,6 +922,11 @@ impl DualValueBinding {
         }
         out
     }
+    /// Returns the state of the vector's magnitude.
+    pub fn state(&self) -> &ValueState {
+        &self.state
+    }
+
     /// Returns a reference to internal [`ValueState`] for the X axis.
     pub fn x_state(&self) -> &ValueState {
         &self.x_state
@@ -732,12 +935,12 @@ impl DualValueBinding {
     pub fn y_state(&self) -> &ValueState {
         &self.y_state
     }
-    /// Returns the [`Instant`] from the last time the internal state transitioned from:
+    /// Returns the [`Duration`] timestamp of the last time the internal state transitioned from:
     /// - 0 to a non-zero value.
     /// - A non-zero value to 0.
     ///
     /// Checks both X and Y axis and returns the most recently transitioned.
-    pub fn last_transition(&self) -> Instant {
+    pub fn last_transition(&self) -> Duration {
         let x = self.x_state.last_transition;
         let y = self.y_state.last_transition;
         if x < y { y } else { x }
@@ -757,11 +960,34 @@ impl DualValueBinding {
     /// Feeds the internal states for each axis a new value.
     ///
     /// This is what the `inlet` system calls to update the state of a binding. You shouldn't need to call this.
-    pub fn feed(&mut self, value: Vec2) -> Option<Duration> {
-        self.x_state.feed(value.x);
-        self.y_state.feed(value.y);
-        if (self.event_trigger)(self.value()) {
-            Some(self.x_state.last_transition.elapsed())
+    pub fn feed(&mut self, value: Vec2, now: Duration) -> Option<Duration> {
+        self.feed_resolved(self.modify(value), now)
+    }
+
+    pub(crate) fn modify(&self, value: Vec2) -> Vec2 {
+        let modified = Vec2::new(
+            apply_modifiers(&self.x_mod_stack, value.x),
+            apply_modifiers(&self.y_mod_stack, value.y),
+        );
+        if self
+            .radial_dead_zone
+            .is_some_and(|minimum| modified.length() < minimum)
+        {
+            Vec2::ZERO
+        } else {
+            modified
+        }
+    }
+
+    pub(crate) fn feed_resolved(&mut self, value: Vec2, now: Duration) -> Option<Duration> {
+        self.x_state.feed(value.x, now);
+        self.y_state.feed(value.y, now);
+        self.state.feed(self.value().length(), now);
+        if self.event_trigger.fires(
+            Vec2::new(self.x_state.previous(), self.y_state.previous()),
+            self.value(),
+        ) {
+            Some(now.saturating_sub(self.last_transition()))
         } else {
             None
         }
@@ -778,17 +1004,25 @@ impl DualValueBinding {
         self.y_mod_stack.push(modifier);
         self
     }
+    pub fn with_condition(mut self, condition: AxisEvent<Vec2>) -> Self {
+        self.event_trigger = condition;
+        self
+    }
+
     pub fn with_event(mut self, event_trigger: fn(Vec2) -> bool) -> Self {
-        self.event_trigger = event_trigger;
+        self.event_trigger = AxisEvent::Custom(event_trigger);
         self
     }
     pub fn from_binding(x: AxisBinding, y: AxisBinding) -> Self {
         Self {
             x_bindings: vec![x],
             y_bindings: vec![y],
+            state: ValueState::default(),
             x_mod_stack: vec![],
+            aggregation: AxisAggregation::default(),
+            radial_dead_zone: None,
             y_mod_stack: vec![],
-            event_trigger: no_event_dual,
+            event_trigger: AxisEvent::None,
             x_state: ValueState::default(),
             y_state: ValueState::default(),
             x_mock: None,
@@ -799,9 +1033,12 @@ impl DualValueBinding {
         Self {
             x_bindings: x,
             y_bindings: y,
+            state: ValueState::default(),
             x_mod_stack: vec![],
+            aggregation: AxisAggregation::default(),
+            radial_dead_zone: None,
             y_mod_stack: vec![],
-            event_trigger: no_event_dual,
+            event_trigger: AxisEvent::None,
             x_state: ValueState::default(),
             y_state: ValueState::default(),
             x_mock: None,
@@ -836,8 +1073,4 @@ impl From<(Vec<AxisBinding>, Vec<AxisBinding>)> for DualValueBinding {
     fn from((x, y): (Vec<AxisBinding>, Vec<AxisBinding>)) -> Self {
         Self::from_bindings(x, y)
     }
-}
-
-fn no_event_dual(_: Vec2) -> bool {
-    false
 }

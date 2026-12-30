@@ -1,7 +1,8 @@
 [package]
 name = "inlet"
-version = "0.7.0"
+version = "0.8.0"
 edition = "2024"
+readme = "README.md"
 description = "Input management with configurable bindings for Bevy game engine."
 authors = ["Dev <devlynknelson@gmail.com>"]
 license = "MIT OR Apache-2.0"
@@ -9,14 +10,30 @@ repository = "https://github.com/Devlyn-Nelson/inlet"
 categories = ["games", "game-development"]
 keywords = ["bevy"]
 
+[dependencies]
+indexmap = "2"
+bevy_input = { version = "0.20.0", default-features = false, optional = true, features = ["serialize"] }
+serde = { version = "1", features = ["derive"], optional = true }
+
 [dependencies.bevy]
 version = "0.20.0"
 default-features = false
-features = ["keyboard", "mouse", "gamepad"]
+features = ["keyboard", "mouse", "gamepad", "touch"]
 
 [features]
+testing = []
+serde = ["dep:serde", "dep:bevy_input", "indexmap/serde"]
 inlet_log = ["bevy/bevy_log"]
 
-[dev-dependencies.bevy]
-version = "0.20.0"
-default-features = true
+examples = ["bevy/2d", "bevy/3d", "bevy/ui"]
+
+[[example]]
+name = "simple"
+required-features = ["examples"]
+
+[[example]]
+name = "visualizer"
+required-features = ["examples"]
+
+[dev-dependencies]
+serde_json = "1"

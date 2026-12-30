@@ -1,284 +1,130 @@
-//! Input to Action Binding library for Bevy Game Engine.
+//! Action bindings for Bevy 0.20. Map keyboard, mouse, gamepad, touch, or
+//! virtual devices to buttons, scalar axes, and two-dimensional axes.
 //!
-//! # Features
+//! See the [migration guides](https://github.com/Devlyn-Nelson/inlet/blob/main/MIGRATING.md)
+//! for upgrades between public releases.
 //!
-//! - Maps Actions to input bindings
-//! - Uses `bevy_input` internally, supports Keyboard, Gamepad, and Mouse.
-//! - Can produce [`Message`] for common input events.
-//! - [`InputBinding`] lets you bind any axis or button to any axis or button like input.
-//!   - [`ActionBinding`] has internal states to best represent button like behavior: JustPressed, Pressed,
-//!     JustReleased, Released. Can also be used as digital (-1, 0, 1) axis.
-//!   - [`ValueBinding`] can return a value (-1.0 to 1.0) from any axis or set of buttons. Can have a stack
-//!     of generic functions that modify the output. Can be used as a button, by default it is assumed any non-zero
-//!     value is pressed, but modifiers can enable you to control this behavior more finely.
-//!   - [`DualValueBinding`] internally behaves as if it is just 2 [`ValueBinding`]'s.
-//! - [`ButtonChord`] (multiple buttons at once) with configurable settings for
-//!   resolving clashing inputs.
-//! - [`ButtonCombo`] (multiple sequentially pressed buttons). Think GTA cheats codes.
+//! ## Quick start
 //!
-//! # Usage
-//!
-//! > see [`examples/events.rs`] to see most of what can be done.
-//!
-//! ## Binding Types to be aware of
-//!
-//! - [`BevyInputKind`] which is and enum that is either [`BevyAxisKind`] or [`BevyButtonKind`]. Both inner types just resolve down to types from `bevy_input`.
-//! - [`BevyAxisButton`] this converts an axis to a button.
-//! - [`ButtonBinding`] this what `inlet` uses as an actual binding to a button-like input. uses [`BevyButtonKind`] and [`BevyAxisButton`] to detect presses.
-//!   - Can be configured to be a Chord (multiple buttons that must be pressed all at once).
-//!   - Can be configured to be a Combo (multiple buttons pressed one after another).
-//! - [`AxisBinding`] this what `inlet` uses as an actual binding to a axis-like input.
-//!
-//! ## Clash Settings
-//!
-//! The behavior of clash detection can be configured on a per player bias ([`ClashSettings`]) or globally ([`DefaultClashSettings`]).
-//!
-//! ### Clash Strategies
-//!
-//! - Unbuffered: Inputs that can clash will be rechecked after all inputs are checked at least once.
-//! - BufferClashing: Inputs that can clash will not be reported for the initial frame they become active. Next frame or after provided [`Duration`] the action with the largest chord that is active will be given the inputs. Note that buttons that can NOT clash with other do NOT get buffered.
-//! - BufferAll: This will cause ALL inputs to buffer. This exists to make things more consistent.
-//! - Disabled: No clash prevention.
-//!
-//! ### Chord Regression
-//!
-//! This enables the ability for chords of smaller lengths to become active after a longer chord was already active.
-//!
-//! ### Component
-//!
-//! If the [`ClashSettings`] component is present on an entity that has a [`InputBindings`] the attached settings will be used.
-//!
-//! ### Resource
-//!
-//! If an entity does not have a [`ClashSettings`] component attached the [`DefaultClashSettings`] resource will be used, otherwise [`ClashSettings::default`] will be used.
-//!
-//! ## Combo Settings
-//!
-//! The behavior of combos can be configured on a per player bias ([`ComboSettings`]) or globally ([`DefaultComboSettings`]).
-//! Maximum duration between combo button presses can be configured as well a Combo Interruption and Combo Progression
-//!
-//! ### Combo Interruption
-//!
-//! - [`NoBreak`] Don't interrupt on incorrect button press.
-//! - [`ButtonsBreak`] Interrupt if an incorrect button was pressed.
-//! - [`AnythingBreaks`] Interrupt if any input change happened.
-//!
-//! ### Combo Progression
-//!
-//! - [`None`] No Rules for progressing a combo.
-//! - [`PreviousMustBeReleased`] The combo will not progress unless the previous expected button in not pressed.
-//! - [`NextMustBeReleased`] The combo will not progress unless the next expected button in not pressed.
-//!
-//! ### Component
-//!
-//! If the [`ComboSettings`] component is present on an entity that has a [`InputBindings`] the attached settings will be used.
-//!
-//! ### Resource
-//!
-//! If an entity does not have a [`ComboSettings`] component attached the [`DefaultComboSettings`] resource will be used, otherwise [`ComboSettings::default`] will be used.
-//!
-//! # Examples
-//!
-//! ## `visualizer`
-//!
-//! There are 4 Columns, 1 for each input button (A, S, D, F).
-//!
-//! There are 3 Rows:
-//!
-//! - The top row is for chords (inputs that are held together). Each column represents a chord that requires that column's input and all inputs to the left to be pressed before the chord can be triggered.
-//! - The middle row is for individual buttons.
-//! - The bottom row is for combos. Like the top row, each column requires all inputs to the left, but instead of holding them all at the same time you must press them one after the other in order.
-//!
-//! See [chord/clash Settings](#clash-settings) and [Combo Settings](#combo-settings) for the explanations for the toggle settings.
-//!
-//! > Be aware that the time for buffered inputs is set really high (half a second) so if you toggle the clash settings to [`BufferAll`] no button, including the toggle buttons, will become active unless held for a the full half second.
-//!
-//! #### Controls
-//!
-//! | Action                           | Input |
-//! | -------------------------------- | ----- |
-//! | Trigger column 1                 | A     |
-//! | Trigger column 2                 | S     |
-//! | Trigger column 3                 | D     |
-//! | Trigger column 4                 | F     |
-//! | Toggle Clash Setting             | F1    |
-//! | Toggle Chord Regression          | F2    |
-//! | Toggle Combo Interupt Setting    | F3    |
-//! | Toggle Combo Progression Setting | F4    |
-//!
-//! ## `simple`
-//!
-//! | Action      | Input                            |
-//! | ----------- | -------------------------------- |
-//! | Move        | WASD                             |
-//! | Jump        | Space                            |
-//! | Zoom Camera | Mouse Scroll Wheel               |
-//! | Grow        | W->S->D->A (One after the other) |
-//! | Shrink      | W+A+S+D (All at once)            |
-//!
-//! ## Code Explanations
-//!
-//! #### Simple (example)
-//!
-//! Create a list of input bindings to be used as a key to register bindings and retrieve values.
-//!
-//! This type MUST implement `Hash + PartialEq + Eq`
+//! Install one [`InputManagementPlugin`] for each action enum, then attach
+//! [`InputBindings`] to each controlled entity. Each action can have multiple
+//! inputs, including chords and combos.
 //!
 //! ```
-//! #[derive(Hash, PartialEq, Eq, Clone)]
-//! enum InputTypes {
-//!     Move,
-//!     Zoom,
+//! use bevy::{input::InputPlugin, prelude::*};
+//! use inlet::{InputBindings, InputManagementPlugin, axis::AxisBinding};
+//!
+//! #[derive(Clone, Copy, PartialEq, Eq, Hash)]
+//! enum Action {
 //!     Jump,
-//!     SecretAbility1,
-//!     SecretAbility2,
-//! }
-//! ```
-//!
-//! Create a Bindings component and add it to your entity.
-//!
-//! ```
-//! InputBindings::<InputTypes>::new()
-//!     // register a jump binding that triggers when either the space key or south on a gamepad is pressed.
-//!     .with_action_binding(
-//!         InputTypes::Jump,
-//!         vec![KeyCode::Space.into(), GamepadButton::South.into()].into(),
-//!     )
-//!     // TODO added gamepad triggers as option for zoom.
-//!     // register a zoom binding that reads values from the scroll wheel.
-//!     .with_value_binding(
-//!         InputTypes::Zoom,
-//!         AxisBinding::mouse_y_scroll().invert().into(),
-//!     )
-//!     // register a move binding that gets the average non-zero value from the wasd on keyboard, the gamepads left stick and dpad.
-//!     .with_dual_value_binding(
-//!         InputTypes::Move,
-//!         (
-//!             vec![
-//!                 AxisBinding::keyboard_da(),
-//!                 AxisBinding::gamepad_left_stick_x(),
-//!                 AxisBinding::gamepad_dpad_right_left(),
-//!             ],
-//!             vec![
-//!                 AxisBinding::keyboard_ws(),
-//!                 AxisBinding::gamepad_left_stick_y(),
-//!                 AxisBinding::gamepad_dpad_up_down(),
-//!             ],
-//!         )
-//!             .into(),
-//!     )
-//!     // register a cheat code binding activated by pressing forward ->
-//!     .with_action_binding(
-//!         InputTypes::SecretAbility1,
-//!         (
-//!             vec![
-//!                 // W -> S -> D -> A
-//!                 ButtonCombo::new(vec![
-//!                     KeyCode::KeyW.into(),
-//!                     KeyCode::KeyS.into(),
-//!                     KeyCode::KeyD.into(),
-//!                     KeyCode::KeyA.into(),
-//!                 ])
-//!                 .into(),
-//!                 // Up -> Down -> Right -> Left on dpad
-//!                 ButtonCombo::new(vec![
-//!                     GamepadButton::DPadUp.into(),
-//!                     GamepadButton::DPadDown.into(),
-//!                     GamepadButton::DPadRight.into(),
-//!                     GamepadButton::DPadLeft.into(),
-//!                 ])
-//!                 .into(),
-//!                 ButtonChord::new(vec![
-//!                     BevyAxisButton::new_positive_only(GamepadAxis::LeftStickY.into())
-//!                         .into(),
-//!                     BevyAxisButton::new_negative_only(GamepadAxis::LeftStickY.into())
-//!                         .into(),
-//!                     BevyAxisButton::new_positive_only(GamepadAxis::LeftStickX.into())
-//!                         .into(),
-//!                     BevyAxisButton::new_negative_only(GamepadAxis::LeftStickX.into())
-//!                         .into(),
-//!                 ])
-//!                 .into(),
-//!             ],
-//!             ButtonEventBinding::WhenPressed,
-//!         )
-//!             .into(),
-//!     )
-//!     .with_action_binding(
-//!         InputTypes::SecretAbility2,
-//!         (
-//!             vec![
-//!                 ButtonChord::new(vec![
-//!                     KeyCode::KeyW.into(),
-//!                     KeyCode::KeyS.into(),
-//!                     KeyCode::KeyA.into(),
-//!                     KeyCode::KeyD.into(),
-//!                 ])
-//!                 .into(),
-//!                 ButtonChord::new(vec![
-//!                     GamepadButton::DPadUp.into(),
-//!                     GamepadButton::DPadDown.into(),
-//!                     GamepadButton::DPadLeft.into(),
-//!                     GamepadButton::DPadRight.into(),
-//!                 ])
-//!                 .into(),
-//!             ],
-//!             ButtonEventBinding::WhenPressed,
-//!         )
-//!             .into(),
-//!     )
-//! ```
-//!
-//! Make a system or systems that use the values from bindings
-//!
-//! > you can also use polling in this system or other systems if you would like.
-//!
-//! ```
-//! fn control_player(
-//!     time: Res<Time>,
-//!     mut player: Single<(&mut Transform, &InputBindings<InputTypes>)>,
-//!     mut camera: Single<&mut Transform, (With<Camera3d>, Without<InputBindings<InputTypes>>)>,
-//! ) {
-//!     let delta_time = time.delta_secs();
-//!     let mover = player.1.get_dual_value(&InputTypes::Move);
-//!     let y_scale = player.0.scale.y * 0.5;
-//!     let mover = Vec3::new(
-//!         // we are inverting x to make the movement in the demo feel more intuitive.
-//!         // mostly because we are directly applying the input values to the translation
-//!         // instead of doing math to make it move the way you might expect.
-//!         -mover.x,
-//!         if player.1.get_action_state(&InputTypes::Jump).just_pressed() {
-//!             10.0 * y_scale
-//!         } else {
-//!             0.0
-//!         },
-//!         mover.y,
-//!     );
-//!     player.0.translation += mover * delta_time;
-//!     let zoom = 1.0 + (player.1.get_value(&InputTypes::Zoom) * delta_time);
-//!     camera.translation *= zoom;
+//!     Move,
 //! }
 //!
-//! fn accept_events(
-//!     mut cheats: MessageReader<InletEvent<InputTypes>>,
-//!     mut player: Single<&mut Transform, With<InputBindings<InputTypes>>>,
-//! ) {
-//!     for cheat in cheats.read() {
-//!         match cheat.kind {
-//!             InputTypes::SecretAbility1 => player.scale += 1.,
-//!             InputTypes::SecretAbility2 => player.scale -= 1.,
-//!             _ => {}
-//!         }
-//!     }
-//! }
+//! let mut app = App::new();
+//! app.add_plugins((MinimalPlugins, InputPlugin, InputManagementPlugin::<Action>::new()));
+//! let player = app.world_mut().spawn(InputBindings::new()
+//!     .with_action_binding(Action::Jump, KeyCode::Space.into())
+//!     .with_dual_value_binding(Action::Move, (
+//!         AxisBinding::keyboard_da(),
+//!         AxisBinding::keyboard_ws(),
+//!     ).into())
+//! ).id();
+//! app.world_mut().resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::Space);
+//! app.update();
+//! let inputs = app.world().get::<InputBindings<Action>>(player).unwrap();
+//! assert!(inputs.just_pressed(&Action::Jump));
 //! ```
 //!
-//! Add `InputManagementPlugin<InputTypes, MessageType>::default()` and your system to your bevy app.
+//! Read actions in `Update` or from a `PreUpdate` system ordered after
+//! [`InletSystems::All`]. Use `InletSystems::<Action>::map()` to condition one
+//! action enum's processing. A skipped or disabled map clears its state and
+//! waits for its held buttons to release before accepting them again.
+//!
+//! Buttons can emit [`InletEvent`] messages on press, release, duration
+//! thresholds, or repeat intervals. Axes have optional modifier stacks, event
+//! conditions, and aggregation policies. Mouse motion and scroll are raw
+//! deltas. A dual-axis action's scalar value is its vector length.
+//!
+//! ## Clash and combo settings
+//!
+//! A [`button::ButtonChord`] requires all its buttons at once. [`ClashSettings`]
+//! chooses between immediate resolution, buffering shared inputs, buffering
+//! all inputs, and allowing overlapping presses. Buffered taps released
+//! before the delay elapses are discarded. Chord regression lets shorter
+//! chords regain input when longer ones release.
+//!
+//! A [`button::ButtonCombo`] advances on new presses. [`ComboSettings`] controls
+//! the timeout and whether a new press outside the combo interrupts it or
+//! adjacent steps must release. [`ActionCombo`] follows mapped actions on
+//! the same entity and action enum, including injected input. Apply settings to an entity or use
+//! [`DefaultClashSettings`] and [`DefaultComboSettings`] for defaults.
+//!
+//! ## Menus and controls
+//!
+//! Assign maps to an [`InputContext`] with `with_context`. Multiple action
+//! enums can share a context. Push it onto [`ActiveContexts`] to enable its
+//! maps, with optional consumption of bound inputs from lower layers for
+//! the same player. Removing a context releases its bindings. A button
+//! held during a context switch stays blocked until released. Analog axis
+//! bindings carry over immediately.
+//!
+//! Use `AxisBinding::while_held` or `DualValueBinding::while_held` to route
+//! axes with a control chord. Use `ActiveContexts::push_while_held` to route
+//! between action enums. Menu navigation can use a stick as a D-pad via
+//! `BevyAxisButton::stick_as_dpad` with `ButtonEventBinding::RepeatAfter`.
+//!
+//! [`InputCapture`] picks up a new physical or virtual input for rebinding.
+//! Use `get_binding_mut`, `replace_bindings`, and `conflicts` on
+//! [`InputBindings`] to edit the map and inspect shared inputs. The optional
+//! `serde` feature serializes built-in bindings and scripts. Function-pointer
+//! variants require application code and are skipped by serde.
+//!
+//! ## Testing and simulation
+//!
+//! [`InputSource`] selects devices for an entity. [`AutoAssignGamepad`]
+//! opts into player-index-based assignment. Use [`VirtualInput`] to exercise
+//! the device pipeline, or inject semantic actions through [`InputBindings`]
+//! and [`InjectAction`]. Exclusive mode isolates the map from devices.
+//! Headless apps can use these APIs without Bevy's `InputPlugin`.
+//!
+//! [`InputRecorder`] creates an [`InputScript`] that [`InputPlayback`] can
+//! play back with its recorded update durations. An opt-in [`FixedInput`]
+//! queues transitions for `FixedUpdate` consumers. Its [`InputCommands`]
+//! can be serialized with the `serde` feature for networking or prediction.
+//! The `testing` feature provides a small Bevy test harness.
+//!
+//! ## Examples
+//!
+//! Run the movement and zoom demo with
+//! `cargo run --features examples --example simple`. It supports WASD or
+//! gamepad movement, Space or the south button to jump, and scroll or triggers
+//! to zoom.
+//!
+//! Run `cargo run --features examples --example visualizer` to compare chords
+//! and combos with A, S, D, and F. F1 through F4 change the clash strategy,
+//! chord regression, combo interruption, and combo progression settings.
 
+mod action_combo;
+pub use action_combo::{ActionCombo, ActionComboError};
 pub mod axis;
 pub mod button;
-// pub mod clash;
+mod context;
+pub use context::{ActiveContexts, InletSet, InletSystems, InputContext};
+mod devices;
+pub use devices::{
+    AutoAssignGamepad, GamepadSelection, InletDeviceLost, InputSource, TouchAxis, VirtualInput,
+};
+mod fixed;
+pub use fixed::{FixedInletSystems, FixedInput, InputCommands};
+mod injection;
+mod rebinding;
+pub use rebinding::InputCapture;
 pub mod manager;
+#[cfg(feature = "testing")]
+pub mod testing;
+pub use injection::{ActionSnapshot, InjectAction, Injection, MockMode};
+mod replay;
+pub use replay::{InputFrame, InputPlayback, InputRecorder, InputScript, PlaybackRepeat};
 mod plugins;
 mod settings;
 mod systems;
@@ -290,18 +136,19 @@ use std::{
 };
 
 use button::ActionBinding;
+use indexmap::IndexMap;
+use manager::InputHandler;
 pub use plugins::InputManagementPlugin;
 pub use settings::*;
 
 use bevy::{
     input::{
         gamepad::{GamepadAxis, GamepadButton},
-        keyboard::KeyCode,
+        keyboard::{Key, KeyCode},
         mouse::MouseButton,
     },
     math::Vec2,
-    platform::collections::HashMap,
-    prelude::{Component, Entity, Message},
+    prelude::{Component, Message, Reflect},
 };
 
 use crate::{
@@ -310,7 +157,7 @@ use crate::{
 };
 
 /// A value from any input.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy)]
 pub enum InputValue {
     /// Input was a button.
     Pressed(bool),
@@ -361,11 +208,19 @@ impl InputValue {
 }
 
 /// A enum of all supported `bevy_input` types that can be used as axis-like bindings.
-#[derive(PartialEq, Eq, Hash, Clone, Copy, Debug)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(PartialEq, Eq, Hash, Clone, Copy, Debug, Reflect)]
 pub enum BevyAxisKind {
     MouseAxis(MouseAxis),
+    TouchAxis(TouchAxis),
     GamepadAxis(GamepadAxis),
     GamepadButton(GamepadButton),
+}
+
+impl From<TouchAxis> for BevyAxisKind {
+    fn from(value: TouchAxis) -> Self {
+        Self::TouchAxis(value)
+    }
 }
 
 impl From<MouseAxis> for BevyAxisKind {
@@ -387,16 +242,26 @@ impl From<GamepadButton> for BevyAxisKind {
 }
 
 /// A enum of all supported `bevy_input` types that can be used as button-like bindings.
-#[derive(PartialEq, Eq, Hash, Clone, Copy, Debug)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(PartialEq, Eq, Hash, Clone, Debug, Reflect)]
 pub enum BevyButtonKind {
     GamepadButton(GamepadButton),
     KeyCode(KeyCode),
+    Key(Key),
     MouseButton(MouseButton),
+    /// At least one touch is held.
+    Touch,
 }
 
 impl From<GamepadButton> for BevyButtonKind {
     fn from(value: GamepadButton) -> Self {
         Self::GamepadButton(value)
+    }
+}
+
+impl From<Key> for BevyButtonKind {
+    fn from(value: Key) -> Self {
+        Self::Key(value)
     }
 }
 
@@ -413,7 +278,8 @@ impl From<MouseButton> for BevyButtonKind {
 }
 
 /// A enum of all supported `bevy_input` types that can be used as bindings.
-#[derive(PartialEq, Eq, Hash, Clone, Copy, Debug)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(PartialEq, Eq, Hash, Clone, Debug, Reflect)]
 pub enum BevyInputKind {
     /// An button-kind from `bevy_input`.
     Button(BevyButtonKind),
@@ -430,6 +296,12 @@ impl From<BevyButtonKind> for BevyInputKind {
 impl From<BevyAxisKind> for BevyInputKind {
     fn from(value: BevyAxisKind) -> Self {
         Self::Axis(value)
+    }
+}
+
+impl From<TouchAxis> for BevyInputKind {
+    fn from(value: TouchAxis) -> Self {
+        Self::Axis(value.into())
     }
 }
 
@@ -454,6 +326,12 @@ impl From<GamepadButton> for BevyInputKind {
     }
 }
 
+impl From<Key> for BevyInputKind {
+    fn from(value: Key) -> Self {
+        Self::Button(value.into())
+    }
+}
+
 impl From<KeyCode> for BevyInputKind {
     fn from(value: KeyCode) -> Self {
         let new: BevyButtonKind = value.into();
@@ -469,6 +347,8 @@ impl From<MouseButton> for BevyInputKind {
 }
 
 /// Generic binding for an input.
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Debug, Reflect)]
 pub enum InputBinding {
     Action(ActionBinding),
     Value(ValueBinding),
@@ -483,7 +363,7 @@ impl InputBinding {
             InputBinding::Value(value_binding) => value_binding.mock(pressed_to_value(pressed)),
             InputBinding::DualValue(dual_value_binding) => {
                 dual_value_binding.mock_x(pressed_to_value(pressed));
-                dual_value_binding.mock_y(pressed_to_value(pressed));
+                dual_value_binding.mock_y(0.0);
             }
         }
     }
@@ -557,26 +437,8 @@ impl InputBinding {
     pub fn state(&self) -> ButtonState {
         match self {
             InputBinding::Action(action_binding) => *action_binding.state(),
-            InputBinding::Value(value_binding) => ButtonState {
-                kind: if value_binding.value() == 0. {
-                    button::ActionableState::Pressed
-                } else {
-                    button::ActionableState::Released
-                },
-                start: value_binding.last_transition(),
-            },
-            InputBinding::DualValue(dual_value_binding) => {
-                let out = dual_value_binding.value();
-
-                ButtonState {
-                    kind: if out.x == 0. && out.y == 0. {
-                        button::ActionableState::Released
-                    } else {
-                        button::ActionableState::Pressed
-                    },
-                    start: dual_value_binding.last_transition(),
-                }
-            }
+            InputBinding::Value(binding) => binding.state().action_state(),
+            InputBinding::DualValue(binding) => binding.state().action_state(),
         }
     }
     /// Returns a boolean value from the input.
@@ -591,16 +453,9 @@ impl InputBinding {
     ///
     /// # [`DualValueBinding`]
     ///
-    /// Returns `true` if the neither value is 0.0.
+    /// Returns `true` if either axis is nonzero.
     pub fn pressed(&self) -> bool {
-        match self {
-            InputBinding::Action(action_binding) => action_binding.pressed(),
-            InputBinding::Value(value_binding) => value_to_press(value_binding.value()),
-            InputBinding::DualValue(dual_value_binding) => {
-                let out = dual_value_binding.value();
-                value_to_press(out.x) && value_to_press(out.y)
-            }
-        }
+        self.state().pressed()
     }
     /// Returns a single `f32` value from the input.
     ///
@@ -614,15 +469,12 @@ impl InputBinding {
     ///
     /// # [`DualValueBinding`]
     ///
-    /// The output will be the average of the two values output from the [`DualValueBinding`].
+    /// Returns the length of the vector from the [`DualValueBinding`].
     pub fn value(&self) -> f32 {
         match self {
             InputBinding::Action(action_binding) => pressed_to_value(action_binding.pressed()),
             InputBinding::Value(value_binding) => value_binding.value(),
-            InputBinding::DualValue(dual_value_binding) => {
-                let out = dual_value_binding.value();
-                (out.x + out.y) * 0.5
-            }
+            InputBinding::DualValue(binding) => binding.value().length(),
         }
     }
     /// Returns a [`Vec2`] from the input.
@@ -649,12 +501,10 @@ impl InputBinding {
     }
 }
 
-/// Default logic for converting a axis value to a button press.
-///
-/// non-zero value are `true`, zero returns `false`.
+/// Converts a nonzero axis value into a button press. NaN is treated as released.
 #[inline]
 pub fn value_to_press(val: f32) -> bool {
-    val != 0.
+    val.abs() > 0.
 }
 
 /// Default logic for converting a button press to axis value.
@@ -665,18 +515,21 @@ pub fn pressed_to_value(pressed: bool) -> f32 {
     if pressed { 1.0 } else { 0.0 }
 }
 
-/// Map actions `K` to an [`InputBinding`]. Also tracks the assigned
-/// [`Gamepads`](bevy::prelude::Gamepad).
-#[derive(Component)]
-pub struct InputBindings<K> {
-    pub(crate) bindings: HashMap<K, InputBinding>,
-    pub(crate) assigned_gamepad: Option<Entity>,
+/// Map actions `K` to an [`InputBinding`].
+#[derive(Debug, Component)]
+#[require(InputHandler<K>)]
+pub struct InputBindings<K: Send + Sync + 'static> {
+    pub(crate) bindings: IndexMap<K, InputBinding>,
     pub(crate) changed: bool,
+    pub(crate) context: Option<InputContext>,
+    pub(crate) mock_mode: MockMode,
+    pub(crate) injected: IndexMap<K, injection::PendingInjection>,
+    pub(crate) action_combos: action_combo::ActionCombos<K>,
 }
 
 impl<K> Default for InputBindings<K>
 where
-    K: Eq + Hash,
+    K: Eq + Hash + Send + Sync + 'static,
 {
     fn default() -> Self {
         Self::new()
@@ -685,14 +538,17 @@ where
 
 impl<K> InputBindings<K>
 where
-    K: Eq + Hash,
+    K: Eq + Hash + Send + Sync + 'static,
 {
     /// Returns a new blank instance.
     pub fn new() -> Self {
         Self {
-            bindings: HashMap::default(),
-            assigned_gamepad: None,
+            bindings: IndexMap::default(),
             changed: true,
+            context: None,
+            mock_mode: MockMode::default(),
+            injected: IndexMap::new(),
+            action_combos: Default::default(),
         }
     }
     /// Returns `true` when binding detects changes to inner map. The input system should also set changed
@@ -701,8 +557,99 @@ where
         std::mem::take(&mut self.changed)
     }
 
+    /// Attaches this map to a named context. Use `None` for an always-active map.
+    pub fn set_context(&mut self, context: Option<InputContext>) {
+        if self.context != context {
+            self.context = context;
+            self.reset();
+        }
+    }
+
+    pub fn with_context(mut self, context: InputContext) -> Self {
+        self.set_context(Some(context));
+        self
+    }
+
+    pub(crate) fn reset(&mut self) {
+        self.changed = true;
+        self.action_combos.reset();
+        for binding in self.bindings.values_mut() {
+            match binding {
+                InputBinding::Action(binding) => binding.reset(),
+                InputBinding::Value(binding) => binding.state = Default::default(),
+                InputBinding::DualValue(binding) => {
+                    binding.state = Default::default();
+                    binding.x_state = Default::default();
+                    binding.y_state = Default::default();
+                }
+            }
+        }
+    }
+
+    /// Replaces the map in the order yielded by the supplied iterator.
+    pub fn replace_bindings(&mut self, bindings: impl IntoIterator<Item = (K, InputBinding)>) {
+        self.bindings = bindings.into_iter().collect();
+        self.injected.clear();
+        self.reset();
+    }
+
+    pub fn remove_binding(&mut self, action: &K) -> Option<InputBinding> {
+        self.injected.shift_remove(action);
+        let removed = self.bindings.shift_remove(action);
+        self.changed |= removed.is_some();
+        removed
+    }
+
+    pub fn clear(&mut self) {
+        self.bindings.clear();
+        self.injected.clear();
+        self.changed = true;
+    }
+
+    pub fn get_binding_mut(&mut self, action: &K) -> Option<&mut InputBinding> {
+        let binding = self.bindings.get_mut(action)?;
+        self.changed = true;
+        Some(binding)
+    }
+
+    pub fn iter(&self) -> impl ExactSizeIterator<Item = (&K, &InputBinding)> {
+        self.bindings.iter()
+    }
+
+    pub fn keys(&self) -> impl ExactSizeIterator<Item = &K> {
+        self.bindings.keys()
+    }
+
+    /// Lists inputs mapped to more than one action, in map order.
+    pub fn conflicts(&self) -> Vec<(BevyInputKind, Vec<&K>)> {
+        let mut inputs = IndexMap::<_, Vec<&K>>::new();
+        for (action, binding) in &self.bindings {
+            for kind in binding.input_kinds() {
+                let actions = inputs.entry(kind).or_default();
+                if actions.last() != Some(&action) {
+                    actions.push(action);
+                }
+            }
+        }
+        inputs
+            .into_iter()
+            .filter(|(_, actions)| actions.len() > 1)
+            .collect()
+    }
+
+    /// Returns the current state, or `None` when the action is unbound.
+    pub fn action_state(&self, action: &K) -> Option<ButtonState> {
+        let state = self.get_binding(action).map(InputBinding::state);
+        #[cfg(feature = "inlet_log")]
+        if state.is_none() {
+            bevy::log::debug!("queried an action without an input binding");
+        }
+        state
+    }
+
     pub fn register_binding(&mut self, name: K, bindings: InputBinding) -> Option<InputBinding> {
         self.changed = true;
+        self.injected.shift_remove(&name);
         self.bindings.insert(name, bindings)
     }
     /// Map an action to a [`InputBinding::Action`].
@@ -750,9 +697,7 @@ where
     }
     /// Returns a [`ButtonState`] that describes the state if the [`InputBinding`] mapped to key `K`.
     pub fn get_action_state(&self, name: &K) -> ButtonState {
-        self.get_binding(name)
-            .map(|binding| binding.state())
-            .unwrap_or_default()
+        self.action_state(name).unwrap_or_default()
     }
     /// Returns `true` if the state of the [`InputBinding`] mapped to key `K` could be considered
     /// [`ActionableState::JustPressed`](crate::button::ActionableState::JustPressed).
@@ -807,6 +752,10 @@ where
 #[derive(Debug, Component, PartialEq, Eq, PartialOrd, Ord, Clone, Copy)]
 pub struct PlayerIndex(pub usize);
 
+/// Suppresses action messages on this entity while continuing to update its bindings.
+#[derive(Component, Debug, Default)]
+pub struct SuppressInletEvents;
+
 impl Deref for PlayerIndex {
     type Target = usize;
 
@@ -834,7 +783,8 @@ pub struct InletEvent<T> {
 }
 
 /// A value from any input.
-#[derive(Debug, Clone)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub enum TriggerValue {
     /// Input was a button.
     Pressed(bool),
@@ -842,4 +792,29 @@ pub enum TriggerValue {
     Value(f32),
     /// Input was a dual axis.
     DualValue(Vec2),
+}
+
+impl TriggerValue {
+    pub fn is_button(self) -> bool {
+        matches!(self, Self::Pressed(_))
+    }
+
+    pub fn is_pressed(self) -> bool {
+        value_to_press(self.get_value())
+    }
+
+    pub fn get_value(self) -> f32 {
+        match self {
+            Self::Pressed(pressed) => pressed_to_value(pressed),
+            Self::Value(value) => value,
+            Self::DualValue(value) => value.length(),
+        }
+    }
+
+    pub fn get_dual_value(self) -> Vec2 {
+        match self {
+            Self::DualValue(value) => value,
+            _ => Vec2::splat(self.get_value()),
+        }
+    }
 }

@@ -1,84 +1,110 @@
 //! Button Like related types.
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use bevy::{
-    input::{keyboard::KeyCode, mouse::MouseButton},
-    prelude::GamepadButton,
+    input::{
+        keyboard::{Key, KeyCode},
+        mouse::MouseButton,
+    },
+    prelude::{GamepadButton, Reflect},
 };
 
 use crate::{
     BevyAxisKind, BevyButtonKind, BevyInputKind, InputValue, axis::ValueState, value_to_press,
 };
 
-/// Creates a button like binding from an axis like binding.
-///
-/// Can also be given a custom function for determining how the axis values should be translated to presses.
-#[allow(unpredictable_function_pointer_comparisons)]
-#[derive(Debug, Clone, PartialEq)]
+/// Creates a digital binding from an analog input.
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Debug, Clone, PartialEq, Reflect)]
 pub struct BevyAxisButton {
     axis: BevyAxisKind,
-    is_pressed_fn: fn(f32) -> bool,
+    press: AxisPress,
+}
+
+/// How an analog axis is translated into a digital input.
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[allow(unpredictable_function_pointer_comparisons)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Reflect)]
+#[reflect(opaque)]
+pub enum AxisPress {
+    #[default]
+    Nonzero,
+    Positive,
+    Negative,
+    /// Press when the axis is greater than or equal to the threshold.
+    Threshold(f32),
+    Stick(StickDirection),
+    #[cfg_attr(feature = "serde", serde(skip))]
+    Custom(fn(f32) -> bool),
+}
+
+/// Direction of a stick axis used as a digital navigation button.
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Reflect)]
+pub enum StickDirection {
+    Positive,
+    Negative,
 }
 
 impl BevyAxisButton {
-    /// Returns a new `BevyAxisButton` where zero is unpressed and any other value is pressed.
+    pub fn new(axis: impl Into<BevyAxisKind>, press: AxisPress) -> Self {
+        Self {
+            axis: axis.into(),
+            press,
+        }
+    }
+
     pub fn new_standard(axis: BevyAxisKind) -> Self {
-        Self {
-            axis,
-            is_pressed_fn: value_to_press,
-        }
+        Self::new(axis, AxisPress::Nonzero)
     }
-    /// Returns a new `BevyAxisButton` with a custom function for mapping axis values to button pressed.
+
     pub fn new_custom(axis: BevyAxisKind, is_pressed_fn: fn(f32) -> bool) -> Self {
-        Self {
-            axis,
-            is_pressed_fn,
-        }
+        Self::new(axis, AxisPress::Custom(is_pressed_fn))
     }
-    /// Returns a new `BevyAxisButton` where negative values are pressed otherwise unpressed.
+
     pub fn new_negative_only(axis: BevyAxisKind) -> Self {
-        Self {
-            axis,
-            is_pressed_fn: f32::is_sign_negative,
-        }
+        Self::new(axis, AxisPress::Negative)
     }
-    /// Returns a new `BevyAxisButton` where positive non-zero values are pressed otherwise unpressed.
+
     pub fn new_positive_only(axis: BevyAxisKind) -> Self {
-        Self {
-            axis,
-            is_pressed_fn: positive_only,
-        }
+        Self::new(axis, AxisPress::Positive)
     }
+
+    /// A navigation button that presses at 0.5 and releases at 0.3.
+    pub fn stick_as_dpad(axis: impl Into<BevyAxisKind>, direction: StickDirection) -> Self {
+        Self::new(axis, AxisPress::Stick(direction))
+    }
+
     pub(crate) fn apply(&self, value: InputValue) -> bool {
-        (self.is_pressed_fn)(value.get_value())
+        let value = value.get_value();
+        match self.press {
+            AxisPress::Nonzero => value_to_press(value),
+            AxisPress::Positive => value > 0.0,
+            AxisPress::Negative => value < 0.0,
+            AxisPress::Threshold(threshold) => value >= threshold,
+            AxisPress::Stick(StickDirection::Positive) => value >= 0.5,
+            AxisPress::Stick(StickDirection::Negative) => value <= -0.5,
+            AxisPress::Custom(predicate) => predicate(value),
+        }
     }
 }
 
 impl From<GamepadButton> for BevyAxisButton {
     fn from(value: GamepadButton) -> Self {
-        BevyAxisButton {
-            axis: BevyAxisKind::GamepadButton(value),
-            is_pressed_fn: value_to_press,
-        }
+        Self::new(value, AxisPress::Nonzero)
     }
 }
 
 impl From<BevyAxisKind> for BevyAxisButton {
     fn from(value: BevyAxisKind) -> Self {
-        BevyAxisButton {
-            axis: value,
-            is_pressed_fn: value_to_press,
-        }
+        Self::new_standard(value)
     }
-}
-
-fn positive_only(input: f32) -> bool {
-    input > 0.
 }
 
 /// The type of button like binding. This is a replacement for [`BevyInputKind`] that
 /// allows for more control over how axis values should be translated to button like values.
-#[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Debug, Clone, PartialEq, Reflect)]
 pub enum ButtonBindingKind {
     Standard(BevyButtonKind),
     Axis(BevyAxisButton),
@@ -88,16 +114,32 @@ impl ButtonBindingKind {
     pub fn kind(&self) -> BevyInputKind {
         match self {
             ButtonBindingKind::Standard(bevy_button_kind) => {
-                BevyInputKind::Button(*bevy_button_kind)
+                BevyInputKind::Button(bevy_button_kind.clone())
             }
             ButtonBindingKind::Axis(bevy_axis_button) => BevyInputKind::Axis(bevy_axis_button.axis),
         }
     }
+    pub(crate) fn stick_direction(&self) -> Option<StickDirection> {
+        match self {
+            Self::Axis(BevyAxisButton {
+                press: AxisPress::Stick(direction),
+                ..
+            }) => Some(*direction),
+            _ => None,
+        }
+    }
+
     pub(crate) fn apply(&self, value: InputValue) -> bool {
         match self {
             ButtonBindingKind::Standard(_) => value.is_pressed(),
             ButtonBindingKind::Axis(bevy_axis_button) => bevy_axis_button.apply(value),
         }
+    }
+}
+
+impl From<Key> for ButtonBindingKind {
+    fn from(value: Key) -> Self {
+        Self::Standard(value.into())
     }
 }
 
@@ -147,9 +189,16 @@ impl From<BevyAxisButton> for ButtonBindingKind {
 }
 
 /// A set of buttons that must all be pressed at once to be considered active.
-#[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(
+    feature = "serde",
+    derive(serde::Serialize, serde::Deserialize),
+    serde(from = "Vec<ButtonBindingKind>", into = "Vec<ButtonBindingKind>")
+)]
+#[derive(Debug, Clone, PartialEq, Reflect)]
+#[reflect(opaque)]
 pub struct ButtonChord {
     actions: Vec<ButtonBindingKind>,
+    kinds: Vec<BevyInputKind>,
 }
 
 impl ButtonChord {
@@ -164,26 +213,46 @@ impl ButtonChord {
     }
     /// Returns all possible [`BevyInputKind`] that are associated with this input.
     pub fn input_kinds(&self) -> Vec<BevyInputKind> {
-        self.actions.iter().map(|asdf| asdf.kind()).collect()
+        self.kinds.clone()
     }
     pub fn new(bindings: Vec<ButtonBindingKind>) -> Self {
-        Self { actions: bindings }
-    }
-    pub(crate) fn apply(&self, value: InputValue) -> bool {
-        if self.actions.is_empty() {
-            value.is_pressed()
-        } else {
-            self.actions[0].apply(value)
+        let kinds = bindings.iter().map(ButtonBindingKind::kind).collect();
+        Self {
+            actions: bindings,
+            kinds,
         }
+    }
+    pub(crate) fn kinds(&self) -> &[BevyInputKind] {
+        &self.kinds
+    }
+}
+
+impl From<Vec<ButtonBindingKind>> for ButtonChord {
+    fn from(value: Vec<ButtonBindingKind>) -> Self {
+        Self::new(value)
+    }
+}
+
+impl From<ButtonChord> for Vec<ButtonBindingKind> {
+    fn from(value: ButtonChord) -> Self {
+        value.actions
     }
 }
 
 /// A set of buttons that must all be pressed one after another to become active.
-#[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Debug, Clone, PartialEq, Reflect)]
 pub struct ButtonCombo {
     actions: Vec<ButtonBindingKind>,
+    #[cfg_attr(feature = "serde", serde(skip))]
+    #[reflect(ignore)]
     current_index: usize,
-    last_hit: Instant,
+    #[cfg_attr(feature = "serde", serde(skip))]
+    #[reflect(ignore)]
+    last_hit: Duration,
+    #[cfg_attr(feature = "serde", serde(skip))]
+    #[reflect(ignore)]
+    pub(crate) pending_edge: bool,
 }
 
 impl ButtonCombo {
@@ -203,7 +272,8 @@ impl ButtonCombo {
         ButtonCombo {
             actions: bindings,
             current_index: 0,
-            last_hit: Instant::now(),
+            last_hit: Duration::ZERO,
+            pending_edge: false,
         }
     }
     /// Grabs the expected button binding that would need to happen in order for the combo to be progressed.
@@ -211,8 +281,8 @@ impl ButtonCombo {
     /// # Warning
     ///
     /// If the timer between expected presses ran out, it will return the first binding.
-    pub fn expected_binding(&self, tolerance: &Duration) -> &ButtonBindingKind {
-        let i = if self.current_index != 0 && &self.last_hit.elapsed() > tolerance {
+    pub fn expected_binding(&self, tolerance: &Duration, now: Duration) -> &ButtonBindingKind {
+        let i = if self.current_index != 0 && &now.saturating_sub(self.last_hit) > tolerance {
             0
         } else {
             self.current_index
@@ -246,9 +316,13 @@ impl ButtonCombo {
     ///
     /// If the duration between the last time `self.hit()` and the call of this function is greater than `self.tolerance`
     /// the combo will reset to the beginning of the combo.
-    pub fn expected_binding_mut(&mut self, tolerance: &Duration) -> &mut ButtonBindingKind {
-        if self.current_index != 0 && &self.last_hit.elapsed() > tolerance {
-            self.current_index = 0;
+    pub fn expected_binding_mut(
+        &mut self,
+        tolerance: &Duration,
+        now: Duration,
+    ) -> &mut ButtonBindingKind {
+        if self.current_index != 0 && &now.saturating_sub(self.last_hit) > tolerance {
+            self.interrupt();
         }
         &mut self.actions[self.current_index]
     }
@@ -273,8 +347,9 @@ impl ButtonCombo {
     }
     /// Tells the combo that the next expected button was pressed "on time". Returns `true` if the combo was
     /// completed, which also indicates that the combo will reset to expect the first button press.
-    pub fn hit(&mut self) -> bool {
-        self.last_hit = Instant::now();
+    pub fn hit(&mut self, now: Duration) -> bool {
+        self.last_hit = now;
+        self.pending_edge = false;
         let next = self.current_index + 1;
         let out = next == self.actions.len();
         if out {
@@ -287,11 +362,14 @@ impl ButtonCombo {
     /// Tells the combo that the combo was interupted and should start over.
     pub fn interrupt(&mut self) {
         self.current_index = 0;
+        self.last_hit = Duration::ZERO;
+        self.pending_edge = false;
     }
 }
 
 /// An individual binding for a button like.
-#[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Debug, Clone, PartialEq, Reflect)]
 pub enum ButtonBinding {
     /// A set of [`ButtonBinding`] that must all be active at once to be active.
     Chord(ButtonChord),
@@ -302,6 +380,14 @@ pub enum ButtonBinding {
 }
 
 impl ButtonBinding {
+    pub(crate) fn buttons(&self) -> &[ButtonBindingKind] {
+        match self {
+            Self::Chord(chord) => chord.bindings(),
+            Self::Combo(combo) => combo.bindings(),
+            Self::Single(button) => std::slice::from_ref(button),
+        }
+    }
+
     /// Returns all possible [`BevyInputKind`] that are associated with this input.
     pub fn input_kinds(&self) -> Vec<BevyInputKind> {
         let mut out = Vec::with_capacity(1);
@@ -311,6 +397,12 @@ impl ButtonBinding {
             ButtonBinding::Single(input) => out.push(input.kind()),
         }
         out
+    }
+}
+
+impl From<Key> for ButtonBinding {
+    fn from(value: Key) -> Self {
+        Self::Single(value.into())
     }
 }
 
@@ -356,12 +448,12 @@ impl From<BevyInputKind> for ButtonBinding {
     }
 }
 
-/// A stored [`ActionableState`] and the [`Instant`] of [`Self::feed`] changed the state to
-/// [`ActionableState::JustPressed`] or [`ActionableState::JustReleased`].
-#[derive(Debug, Hash, Copy, Clone, PartialEq, Eq)]
+/// A stored [`ActionableState`] and its transition time on the input clock.
+#[derive(Debug, Default, Hash, Copy, Clone, PartialEq, Eq)]
 pub struct ButtonState {
     pub(crate) kind: ActionableState,
-    pub(crate) start: Instant,
+    pub(crate) start: Duration,
+    pub(crate) sampled_at: Duration,
 }
 
 impl ButtonState {
@@ -377,6 +469,7 @@ impl ButtonState {
             previous,
             current,
             last_transition: self.start,
+            sampled_at: self.sampled_at,
         }
     }
     /// Returns the current [`ActionableState`].
@@ -386,7 +479,7 @@ impl ButtonState {
     /// The amount of time passed between now and the last time the internal state
     /// was changed to [`ActionableState::JustPressed`] or [`ActionableState::JustReleased`].
     pub fn last_transition(&self) -> Duration {
-        self.start.elapsed()
+        self.sampled_at.saturating_sub(self.start)
     }
     /// Returns `true` if the internal [`ActionableState`] is `JustPressed`.
     pub fn just_pressed(&self) -> bool {
@@ -404,18 +497,19 @@ impl ButtonState {
     ///
     /// Note that a state of `JustPressed` will always return `false`.
     pub fn held_for(&self, duration: &Duration) -> bool {
-        matches!(self.kind, ActionableState::Pressed) && self.start.elapsed() >= *duration
+        matches!(self.kind, ActionableState::Pressed)
+            && self.sampled_at.saturating_sub(self.start) >= *duration
     }
     /// Returns `true` if the internal [`ActionableState`] is `Pressed` and the result of [`Self::last_transition`]
     /// is greater than or equal to `start` and less than `stop`.
     pub fn held_range(&self, start: &Duration, stop: &Duration) -> bool {
-        let elapsed = self.start.elapsed();
+        let elapsed = self.sampled_at.saturating_sub(self.start);
         matches!(self.kind, ActionableState::Pressed) && elapsed >= *start && elapsed < *stop
     }
     /// Returns time elapsed for a pressed state or `None`.
     pub fn try_get_held_duration(&self) -> Option<Duration> {
         if matches!(self.kind, ActionableState::Pressed) {
-            Some(self.start.elapsed())
+            Some(self.sampled_at.saturating_sub(self.start))
         } else {
             None
         }
@@ -434,28 +528,20 @@ impl ButtonState {
     /// `pressed` will feed the internal state `true` meaning that the action is being held.
     ///
     /// Returning `true` signifies that the internal state has changed.
-    pub fn feed(&mut self, pressed: bool) -> bool {
+    pub fn feed(&mut self, pressed: bool, now: Duration) -> bool {
+        self.sampled_at = now;
         match self.kind.tick(pressed) {
             ActionableStateTick::None => false,
             ActionableStateTick::Changed => true,
             ActionableStateTick::Transitioned => {
-                self.start = Instant::now();
+                self.start = now;
                 true
             }
         }
     }
 }
 
-impl Default for ButtonState {
-    fn default() -> Self {
-        Self {
-            kind: Default::default(),
-            start: Instant::now(),
-        }
-    }
-}
-
-/// Describes if the state of a [`ActionableState`] changed and how.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ActionableStateTick {
     /// No change
     None,
@@ -465,8 +551,8 @@ pub enum ActionableStateTick {
     Transitioned,
 }
 
-/// Describes the state of a button.
 #[derive(Debug, Hash, Copy, Clone, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum ActionableState {
     /// Button is not pressed.
     #[default]
@@ -534,18 +620,23 @@ impl ActionableState {
     }
 }
 
-// TODO Add the last frames state to the bindings so that we don't create the same event twice (unless that is
-// the desired effect). This would also enable the ability to use this library without events.
-// TODO Add some way to add conditions to the event activation for example should a event happen
-// `while_pressed`, `when_pressed`, `just_pressed`, `when_released`, `while_pressed_for`, `when_pressed_for`,
-// `while_pressed_between`, `when_pressed_between`.
 /// An Action or Button with an [`ActionableState`], one or many [`ButtonBinding`], and a [`ButtonEventBinding`].
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Debug, Reflect)]
 pub struct ActionBinding {
     pub(crate) bindings: Vec<ButtonBinding>,
     pub(crate) event: ButtonEventBinding,
+    #[cfg_attr(feature = "serde", serde(skip))]
+    #[reflect(ignore)]
     pub(crate) state: ButtonState,
+    #[cfg_attr(feature = "serde", serde(skip))]
+    #[reflect(ignore)]
     pub(crate) mocked: bool,
+    pub(crate) mode_switch: Option<ButtonChord>,
     auto_hold: Option<Duration>,
+    #[cfg_attr(feature = "serde", serde(skip))]
+    #[reflect(ignore)]
+    next_repeat: Option<Duration>,
 }
 
 impl ActionBinding {
@@ -554,6 +645,9 @@ impl ActionBinding {
         let mut out = Vec::default();
         for b in &self.bindings {
             out.extend(b.input_kinds());
+        }
+        if let Some(chord) = &self.mode_switch {
+            out.extend_from_slice(chord.kinds());
         }
         out
     }
@@ -608,9 +702,18 @@ impl ActionBinding {
             event,
             state: ButtonState::default(),
             mocked: false,
+            mode_switch: None,
             auto_hold: None,
+            next_repeat: None,
         }
     }
+    /// An action reflecting a control-mode chord without participating in clashes.
+    pub fn mode_switch(chord: ButtonChord, event: ButtonEventBinding) -> Self {
+        let mut binding = Self::new(Vec::new(), event);
+        binding.mode_switch = Some(chord);
+        binding
+    }
+
     pub fn new_no_event(bindings: Vec<ButtonBinding>) -> Self {
         Self::new(bindings, ButtonEventBinding::None)
     }
@@ -625,25 +728,67 @@ impl ActionBinding {
         self.state.last_transition()
     }
 
-    /// Feeds the state of the binding and returns a `T` if configured to do so for the current state.
-    pub fn feed(&mut self, pressed: bool) -> Option<Duration> {
-        let pressed = if let Some(hold) = self.auto_hold
-            && self.state.kind().is_pressed()
-            && self.state.start.elapsed() < hold
-        {
-            true
-        } else {
-            pressed
-        };
-        if self.state.feed(pressed) {
-            if self.event.try_get_event(&self.state) {
-                Some(self.state.start.elapsed())
+    /// Updates the binding and returns the duration associated with an emitted event.
+    pub fn feed(&mut self, pressed: bool, now: Duration) -> Option<Duration> {
+        self.feed_input(pressed, now, false)
+    }
+
+    pub(crate) fn preview_pressed(
+        &self,
+        pressed: bool,
+        now: Duration,
+        force_release: bool,
+    ) -> bool {
+        pressed
+            || (!force_release
+                && self.auto_hold.is_some_and(|hold| {
+                    self.state.pressed() && now.saturating_sub(self.state.start) < hold
+                }))
+    }
+
+    pub(crate) fn feed_input(
+        &mut self,
+        pressed: bool,
+        now: Duration,
+        force_release: bool,
+    ) -> Option<Duration> {
+        let elapsed = now.saturating_sub(self.state.start);
+        let pressed = self.preview_pressed(pressed, now, force_release);
+        self.state.feed(pressed, now);
+        let triggered = if let ButtonEventBinding::RepeatAfter { delay, rate } = self.event {
+            if self.state.just_pressed() {
+                self.next_repeat = now.checked_add(delay);
+                true
+            } else if self.state.released() {
+                self.next_repeat = None;
+                false
+            } else if self.next_repeat.is_some_and(|deadline| now >= deadline) {
+                self.next_repeat = now.checked_add(rate);
+                true
             } else {
-                None
+                false
             }
         } else {
-            None
+            self.event.try_get_event(&self.state)
+        };
+        triggered.then(|| {
+            if self.state.just_released() {
+                elapsed
+            } else {
+                self.state.last_transition()
+            }
+        })
+    }
+
+    pub(crate) fn reset(&mut self) {
+        self.state = ButtonState::default();
+        self.next_repeat = None;
+        for binding in &mut self.bindings {
+            if let ButtonBinding::Combo(combo) = binding {
+                combo.interrupt();
+            }
         }
+        self.event.try_get_event(&self.state);
     }
     pub fn mock(&mut self, pressed: bool) {
         self.mocked = pressed;
@@ -666,6 +811,12 @@ impl From<(ButtonBinding, ButtonEventBinding)> for ActionBinding {
 impl From<ButtonBinding> for ActionBinding {
     fn from(value: ButtonBinding) -> Self {
         ActionBinding::new_no_event(vec![value])
+    }
+}
+
+impl From<Key> for ActionBinding {
+    fn from(value: Key) -> Self {
+        Self::new_no_event(vec![value.into()])
     }
 }
 
@@ -712,48 +863,43 @@ impl From<ButtonCombo> for ActionBinding {
 }
 
 /// Conditionals for a [`ActionBinding`] to emit a [`Message`](bevy::prelude::Message).
-#[derive(Clone)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, Debug, Reflect)]
 pub enum ButtonEventBinding {
     /// When the state transitions to `JustPressed`.
     WhenPressed,
-    /// While the state is `Pressed`.
+    /// Each update while the button is down, including the initial press.
     WhilePressed,
     /// When the state is `Pressed` for a duration.
-    WhenPressedFor(Duration, bool),
+    WhenPressedFor(Duration, #[cfg_attr(feature = "serde", serde(skip))] bool),
     /// While the state is `Pressed` for a duration.
     WhilePressedFor(Duration),
     /// While the state is `Pressed` for a duration between `start` sand `stop`.
     PressedRange { start: Duration, end: Duration },
-    /// Passes the [`Duration`] the state has been Pressed into your function allowing you to optionally return
-    /// a [`Message`](bevy::prelude::Message) if you want it sent.
+    /// Emits the current hold duration each update after the initial press.
     CapturePressDuration,
     /// When the state transitions to `JustReleased`.
     WhenReleased,
     /// While the state is `Released`.
     WhileReleased,
+    /// Emits on press, then at most once per update after the delay and at the given interval.
+    RepeatAfter { delay: Duration, rate: Duration },
     /// Never send messages
     None,
 }
 
 impl ButtonEventBinding {
-    pub fn is_none(&self) -> bool {
-        matches!(self, Self::None)
-    }
     pub fn try_get_event(&mut self, state: &ButtonState) -> bool {
         match self {
             ButtonEventBinding::WhenPressed => state.just_pressed(),
             ButtonEventBinding::WhilePressed => state.pressed(),
             ButtonEventBinding::WhenPressedFor(duration, activated) => {
-                if *activated {
-                    false
-                } else if state.held_for(duration) {
-                    if !*activated {
-                        *activated = true;
-                    }
-                    true
-                } else {
-                    false
+                if state.released() {
+                    *activated = false;
                 }
+                let trigger = !*activated && state.held_for(duration);
+                *activated |= trigger;
+                trigger
             }
             ButtonEventBinding::WhilePressedFor(duration) => state.held_for(duration),
             ButtonEventBinding::PressedRange { start, end } => state.held_range(start, end),
@@ -762,6 +908,7 @@ impl ButtonEventBinding {
             }
             ButtonEventBinding::WhenReleased => state.just_released(),
             ButtonEventBinding::WhileReleased => state.released(),
+            ButtonEventBinding::RepeatAfter { .. } => state.just_pressed(),
             ButtonEventBinding::None => false,
         }
     }

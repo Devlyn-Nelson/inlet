@@ -8,8 +8,6 @@ use inlet::{
 fn main() {
     App::new()
         .add_plugins(DefaultPlugins)
-        // Add the plugin, if you are not using [`Message`] types use [`SimpleInputManagementPlugin`]
-        // instead because it only need the InputType.
         .add_plugins(InputManagementPlugin::<InputTypes>::default())
         .add_systems(Startup, setup)
         .add_systems(Update, (gravity, control_player, accept_events))
@@ -40,21 +38,22 @@ fn setup(
     ));
     // cube
     commands.spawn((
-        // Provide bindings to a entity.
-        //
-        // If you are using [`SimpleInputManagementPlugin`] because you don't using messages
-        // use [`SimpleInputBindings`] here instead.
+        // Attach all controls to the player entity.
         InputBindings::<InputTypes>::new()
             // register a jump binding that triggers when either the space key or south on a gamepad is pressed.
             .with_action_binding(
                 InputTypes::Jump,
                 vec![KeyCode::Space.into(), GamepadButton::South.into()].into(),
             )
-            // TODO added gamepad triggers as option for zoom.
-            // register a zoom binding that reads values from the scroll wheel.
+            // Zoom with the scroll wheel or analog triggers.
             .with_value_binding(
                 InputTypes::Zoom,
-                AxisBinding::mouse_y_scroll().invert().into(),
+                vec![
+                    AxisBinding::mouse_y_scroll().invert(),
+                    AxisBinding::gamepad_left_trigger(),
+                    AxisBinding::gamepad_right_trigger().invert(),
+                ]
+                .into(),
             )
             // register a move binding that gets the average non-zero value from the wasd on keyboard, the gamepads left stick and dpad.
             .with_dual_value_binding(
@@ -94,7 +93,7 @@ fn setup(
                             GamepadButton::DPadLeft.into(),
                         ])
                         .into(),
-                        ButtonChord::new(vec![
+                        ButtonCombo::new(vec![
                             BevyAxisButton::new_positive_only(GamepadAxis::LeftStickY.into())
                                 .into(),
                             BevyAxisButton::new_negative_only(GamepadAxis::LeftStickY.into())

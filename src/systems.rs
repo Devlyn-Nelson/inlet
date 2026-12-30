@@ -1,513 +1,685 @@
+use std::time::Duration;
+
 use bevy::{
-    ecs::{entity::Entity, query::Without, system::Commands, world::Mut},
-    input::{
-        ButtonInput,
-        gamepad::Gamepad,
-        mouse::{AccumulatedMouseMotion, AccumulatedMouseScroll, MouseButton},
-    },
+    ecs::{query::Without, system::SystemParam},
     math::Vec2,
-    prelude::{KeyCode, MessageWriter, Query, Res},
+    platform::collections::{HashMap, HashSet},
+    prelude::{Local, MessageWriter, Query, Res},
+    time::{Real, Time},
 };
 
 use crate::{
-    ClashSettings, ComboInterruptSettings, ComboProgressionSettings, ComboSettings,
-    DefaultClashSettings, DefaultComboSettings, InletEvent, InputBindings, InputValue, PlayerIndex,
-    TriggerValue,
-    axis::{AxisBinding, AxisBindingKind},
+    ActiveContexts, BevyInputKind, ClashSettings, ComboInterruptSettings, ComboProgressionSettings,
+    ComboSettings, DefaultClashSettings, DefaultComboSettings, InletEvent, InputBindings,
+    InputFrame, InputPlayback, InputRecorder, InputSource, MockMode, PlayerIndex,
+    SuppressInletEvents, TriggerValue, VirtualInput,
+    action_combo::ActionSample,
+    axis::{AxisAggregation, AxisBinding, AxisBindingKind},
     button::{ButtonBinding, ButtonCombo},
+    context::ContextClaims,
+    devices::Devices,
     manager::{DisableInputManager, InputHandler},
     plugins::InputKey,
     pressed_to_value,
 };
 
-//TODO system that automatically detects gamepad connections and disconnection and tries to keep everyone connected.
-
-/// This is for when a combos expected button is pressed. this will check the proper rules and check to
-/// verify them.
-fn expected_is_pressed(
-    button_combo: &mut ButtonCombo,
-    input_handler: &mut Mut<InputHandler>,
-    clash_settings: &ClashSettings,
-    combo_settings: &ComboSettings,
-) -> InputValue {
-    match combo_settings.progression_settings() {
-        ComboProgressionSettings::None => button_combo.hit().into(),
-        ComboProgressionSettings::PreviousMustBeReleased => {
-            let prev = button_combo.previous_binding();
-            // If a previous button exist check that it is released.
-            if let Some(p) = prev {
-                // Either differ to re-poll or if previous is not pressed hit the combo.
-                let b = vec![p.kind()];
-                if let Some(pre_asdf) = input_handler.poll(&b, clash_settings)
-                    && !p.apply(pre_asdf)
-                {
-                    button_combo.hit().into()
-                } else {
-                    false.into()
-                }
-            } else {
-                // No previous, hit because pressed.
-                button_combo.hit().into()
-            }
-        }
-        ComboProgressionSettings::NextMustBeReleased => {
-            let next = button_combo.next_binding();
-            // If a next button exist check that it is released.
-            if let Some(p) = next {
-                // Either differ to re-poll or if next is not pressed hit the combo.
-                let b = vec![p.kind()];
-                if let Some(pre_asdf) = input_handler.poll(&b, clash_settings)
-                    && !p.apply(pre_asdf)
-                {
-                    button_combo.hit().into()
-                } else {
-                    false.into()
-                }
-            } else {
-                // No next, hit because pressed.
-                button_combo.hit().into()
-            }
-        }
+fn update_combo<K: Send + Sync + 'static>(
+    combo: &mut ButtonCombo,
+    handler: &InputHandler<K>,
+    clash_strategy: crate::ClashStrategy,
+    settings: &ComboSettings,
+    now: Duration,
+) -> bool {
+    let interrupted = match settings.interrupt_settings() {
+        ComboInterruptSettings::NoBreak => false,
+        ComboInterruptSettings::ButtonsBreak => handler.poll_interrupt(combo, false),
+        ComboInterruptSettings::AnythingBreaks => handler.poll_interrupt(combo, true),
+    };
+    if interrupted {
+        combo.interrupt();
+        return false;
     }
-}
-
-pub fn system_gather_button_inputs<K>(
-    mut commands: Commands,
-    mut writer: MessageWriter<InletEvent<K>>,
-    mut bindings: Query<
-        (
-            Entity,
-            &mut InputBindings<K>,
-            Option<&mut InputHandler>,
-            Option<&ClashSettings>,
-            Option<&ComboSettings>,
-            Option<&PlayerIndex>,
-        ),
-        Without<DisableInputManager<K>>,
-    >,
-    gamepad_query: Query<&Gamepad>,
-    default_clash_settings: Option<Res<DefaultClashSettings>>,
-    default_combo_settings: Option<Res<DefaultComboSettings>>,
-    keyboard: Res<ButtonInput<KeyCode>>,
-    mouse: Res<ButtonInput<MouseButton>>,
-    accumulated_mouse_motion: Res<AccumulatedMouseMotion>,
-    accumulated_mouse_scroll: Res<AccumulatedMouseScroll>,
-) where
-    K: InputKey + Send + Sync + 'static,
-{
-    let default_combo_settings: ComboSettings = if let Some(d) = default_combo_settings {
-        **d
-    } else {
-        ComboSettings::default()
-    };
-    let default_clash_settings: ClashSettings = if let Some(d) = default_clash_settings {
-        **d
-    } else {
-        ClashSettings::default()
-    };
-    let players = bindings.count();
-    for (entity, mut bindings, mut input_handler, clash_settings, combo_settings, player_index) in
-        bindings.iter_mut()
+    let expected = combo.expected_binding(settings.tolerance(), now);
+    let kind = expected.kind();
+    let pressed = handler.button_pressed(expected);
+    combo.pending_edge = pressed && (combo.pending_edge || handler.button_edge(expected));
+    if !combo.pending_edge
+        || (!clash_strategy.is_disabled()
+            && !handler
+                .repoll(std::slice::from_ref(&kind), true)
+                .is_pressed())
     {
-        let combo_settings = combo_settings.unwrap_or_else(|| &default_combo_settings);
-        let clash_settings = clash_settings.unwrap_or_else(|| &default_clash_settings);
-        let Some(input_handler) = &mut input_handler else {
-            if let Ok(mut e_cmds) = commands.get_entity(entity) {
-                e_cmds.try_insert(InputHandler::default());
-            }
-            continue;
-        };
-        let gamepads = if players == 1 {
-            gamepad_query.iter().collect()
-        } else if let Some(gamepad) = &bindings.assigned_gamepad {
-            match gamepad_query.get(*gamepad) {
-                Ok(inputs) => vec![inputs],
-                Err(_) => {
-                    #[cfg(feature = "inlet_log")]
-                    bevy::log::warn!("controller disconnected");
-                    bindings.assigned_gamepad = None;
-                    Vec::new()
-                }
-            }
-        } else {
-            Vec::new()
-        };
-
-        if bindings.changed() {
-            input_handler.update_list(&bindings.bindings);
-        } else {
-            input_handler.tick(clash_settings);
-        }
-
-        input_handler.update(
-            &gamepads,
-            keyboard.as_ref(),
-            mouse.as_ref(),
-            accumulated_mouse_motion.as_ref(),
-            accumulated_mouse_scroll.as_ref(),
-        );
-
-        // TODO figure out a way to do input binding sorting so non-buffered clash
-        // detection can work better.
-        //
-        // if maybe_clash.map(|c| c.settings().needs_sorting()).unwrap_or_default() {
-        //     for (key, binding) in bindings.bindings.iter() {
-        //     }
-        // }else{
-        let mut repoll = Vec::default();
-        // TODO check if repoll can use key references instead of cloned.
-        for (key, bind) in bindings.bindings.iter_mut() {
-            match bind {
-                crate::InputBinding::Action(action_binding) => {
-                    let mut pressed = action_binding.mocked;
-                    let mut re = Vec::default();
-                    for (i, button_binding) in action_binding.bindings.iter_mut().enumerate() {
-                        let v = match button_binding {
-                            ButtonBinding::Chord(button_chord) => input_handler
-                                .poll(&button_chord.input_kinds(), clash_settings)
-                                .map(|v| button_chord.apply(v)),
-                            ButtonBinding::Combo(button_combo) => {
-                                let expected =
-                                    button_combo.expected_binding_mut(combo_settings.tolerance());
-                                // Always defer to repoll for combos so that we can properly detect
-                                // combo breaking hits.
-                                input_handler.poll(&[expected.kind()], clash_settings);
-                                None
-                            }
-                            ButtonBinding::Single(bevy_input_kind) => input_handler
-                                .poll(&[bevy_input_kind.kind()], clash_settings)
-                                .map(|v| v.is_pressed()),
-                        };
-                        if let Some(p) = v {
-                            pressed |= p;
-                        } else {
-                            re.push(i);
-                        }
-                    }
-                    if re.is_empty() {
-                        if let Some(duration) = action_binding.feed(pressed)
-                            && let Some(pi) = player_index
-                        {
-                            writer.write(InletEvent {
-                                player: **pi,
-                                kind: key.clone(),
-                                data: TriggerValue::Pressed(pressed),
-                                duration,
-                            });
-                        }
-                    } else {
-                        repoll.push(Repoll {
-                            key: key.clone(),
-                            x_i: re,
-                            x: InputValue::Pressed(pressed),
-                            y: InputValue::default(),
-                            y_i: vec![],
-                        });
-                    }
-                }
-                crate::InputBinding::Value(value_binding) => {
-                    match check_axes(
-                        &mut value_binding.bindings,
-                        input_handler,
-                        clash_settings,
-                        value_binding.mock,
-                    ) {
-                        Ok(v) => {
-                            if let Some(duration) = value_binding.feed(v)
-                                && let Some(pi) = player_index
-                            {
-                                writer.write(InletEvent {
-                                    player: **pi,
-                                    kind: key.clone(),
-                                    data: TriggerValue::Value(v),
-                                    duration,
-                                });
-                            }
-                        }
-                        Err((value, re)) => repoll.push(Repoll {
-                            key: key.clone(),
-                            x: InputValue::Value(value),
-                            x_i: re,
-                            y: InputValue::default(),
-                            y_i: vec![],
-                        }),
-                    }
-                }
-                crate::InputBinding::DualValue(dual_value_binding) => {
-                    let x = check_axes(
-                        &mut dual_value_binding.x_bindings,
-                        input_handler,
-                        clash_settings,
-                        dual_value_binding.x_mock,
-                    );
-                    let y = check_axes(
-                        &mut dual_value_binding.y_bindings,
-                        input_handler,
-                        clash_settings,
-                        dual_value_binding.y_mock,
-                    );
-
-                    match (x, y) {
-                        (Ok(x), Ok(y)) => {
-                            let v = Vec2::new(x, y);
-                            if let Some(duration) = dual_value_binding.feed(v)
-                                && let Some(pi) = player_index
-                            {
-                                writer.write(InletEvent {
-                                    player: **pi,
-                                    kind: key.clone(),
-                                    data: TriggerValue::DualValue(v),
-                                    duration,
-                                });
-                            }
-                        }
-                        (Err((x, x_i)), Err((y, y_i))) => {
-                            repoll.push(Repoll {
-                                key: key.clone(),
-                                x: x.into(),
-                                x_i,
-                                y: y.into(),
-                                y_i,
-                            });
-                        }
-                        (Err((x, x_i)), Ok(y)) => {
-                            repoll.push(Repoll {
-                                key: key.clone(),
-                                x: x.into(),
-                                x_i,
-                                y: y.into(),
-                                y_i: vec![],
-                            });
-                        }
-                        (Ok(x), Err((y, y_i))) => {
-                            repoll.push(Repoll {
-                                key: key.clone(),
-                                x: x.into(),
-                                x_i: vec![],
-                                y: y.into(),
-                                y_i,
-                            });
-                        }
-                    }
-                }
-            }
-        }
-        for r in repoll {
-            if let Some(bind) = bindings.bindings.get_mut(&r.key) {
-                match bind {
-                    crate::InputBinding::Action(action_binding) => {
-                        let mut pressed = false;
-                        for index in r.x_i {
-                            let button_binding = &mut action_binding.bindings[index];
-                            pressed |= match button_binding {
-                                ButtonBinding::Chord(button_chord) => {
-                                    let out = input_handler.repoll(&button_chord.input_kinds());
-                                    button_chord.apply(out)
-                                }
-                                ButtonBinding::Combo(button_combo) => {
-                                    let b =
-                                        button_combo.expected_binding(combo_settings.tolerance());
-                                    let mut check = Vec::with_capacity(3);
-                                    check.push(b.kind());
-                                    let out = input_handler.repoll(&check);
-                                    if let Some(prev) = button_combo.previous_binding() {
-                                        check.push(prev.kind());
-                                    }
-                                    if let Some(next) = button_combo.next_binding() {
-                                        check.push(next.kind());
-                                    }
-                                    if match combo_settings.interrupt_settings() {
-                                        ComboInterruptSettings::NoBreak => false,
-                                        ComboInterruptSettings::ButtonsBreak => {
-                                            input_handler.poll_interrupt(&check, false)
-                                        }
-                                        ComboInterruptSettings::AnythingBreaks => {
-                                            input_handler.poll_interrupt(&check, true)
-                                        }
-                                    } {
-                                        button_combo.interrupt();
-                                        false
-                                    } else if b.apply(out) {
-                                        expected_is_pressed(
-                                            button_combo,
-                                            input_handler,
-                                            clash_settings,
-                                            combo_settings,
-                                        )
-                                        .is_pressed()
-                                    } else {
-                                        false
-                                    }
-                                }
-                                ButtonBinding::Single(bevy_input_kind) => {
-                                    let b = vec![bevy_input_kind.kind()];
-                                    input_handler.repoll(&b).is_pressed()
-                                }
-                            };
-                        }
-                        if let Some(duration) = action_binding.feed(pressed)
-                            && let Some(pi) = player_index
-                        {
-                            writer.write(InletEvent {
-                                player: **pi,
-                                kind: r.key.clone(),
-                                data: TriggerValue::Pressed(pressed),
-                                duration,
-                            });
-                        }
-                    }
-                    crate::InputBinding::Value(value_binding) => {
-                        let v = re_check_axes(
-                            &value_binding.bindings,
-                            &r.x_i,
-                            r.x.get_value(),
-                            input_handler,
-                        );
-                        if let Some(duration) = value_binding.feed(v)
-                            && let Some(pi) = player_index
-                        {
-                            writer.write(InletEvent {
-                                player: **pi,
-                                kind: r.key.clone(),
-                                data: TriggerValue::Value(v),
-                                duration,
-                            });
-                        }
-                    }
-                    crate::InputBinding::DualValue(dual_value_binding) => {
-                        let x = re_check_axes(
-                            &dual_value_binding.x_bindings,
-                            &r.x_i,
-                            r.x.get_value(),
-                            input_handler,
-                        );
-                        let y = re_check_axes(
-                            &dual_value_binding.y_bindings,
-                            &r.y_i,
-                            r.y.get_value(),
-                            input_handler,
-                        );
-                        let v = Vec2 { x, y };
-                        if let Some(duration) = dual_value_binding.feed(v)
-                            && let Some(pi) = player_index
-                        {
-                            writer.write(InletEvent {
-                                player: **pi,
-                                kind: r.key.clone(),
-                                data: TriggerValue::DualValue(v),
-                                duration,
-                            });
-                        }
-                    }
-                }
-            }
-        }
+        return false;
     }
-}
-
-struct Repoll<K> {
-    key: K,
-    x: InputValue,
-    x_i: Vec<usize>,
-    y: InputValue,
-    y_i: Vec<usize>,
-}
-
-fn check_axes(
-    bindings: &mut [AxisBinding],
-    handler: &mut InputHandler,
-    clash_settings: &ClashSettings,
-    mock: Option<f32>,
-) -> Result<f32, (f32, Vec<usize>)> {
-    let mut re = Vec::default();
-    let (mut value, mut count) = if let Some(m) = mock { (m, 1) } else { (0., 0) };
-    for (i, b) in bindings.iter_mut().enumerate() {
-        let v = match b.kind() {
-            AxisBindingKind::Single(bevy_input_kind) => {
-                handler.poll(&[*bevy_input_kind], clash_settings)
-            }
-            AxisBindingKind::Buttons { plus, minus } => {
-                let p = if let Some(binding) = plus {
-                    handler
-                        .poll(&[binding.kind()], clash_settings)
-                        .map(|out| pressed_to_value(binding.apply(out)))
-                } else {
-                    Some(0.)
-                };
-                let m = if let Some(binding) = minus {
-                    handler
-                        .poll(&[binding.kind()], clash_settings)
-                        .map(|out| pressed_to_value(binding.apply(out)))
-                } else {
-                    Some(0.)
-                };
-                if let (Some(p), Some(m)) = (p, m) {
-                    Some(InputValue::Value(p - m))
-                } else {
-                    None
-                }
-            }
-        };
-        let v = if let Some(v) = v {
-            v
-        } else {
-            re.push(i);
-            continue;
-        };
-        if v.is_pressed() {
-            value += v.get_value();
-            count += 1;
-        }
-    }
-    let avg = if count == 0 {
-        0.
-    } else {
-        value / (count as f32)
+    let other = match settings.progression_settings() {
+        ComboProgressionSettings::None => None,
+        ComboProgressionSettings::PreviousMustBeReleased => combo.previous_binding(),
+        ComboProgressionSettings::NextMustBeReleased => combo.next_binding(),
     };
-    if re.is_empty() {
-        Ok(avg)
-    } else {
-        Err((avg, re))
+    if other.is_some_and(|button| button.kind() != kind && handler.button_pressed(button)) {
+        combo.pending_edge = false;
+        return false;
+    }
+    combo.hit(now)
+}
+
+type ManagedMaps<'w, 's, K> = Query<
+    'w,
+    's,
+    (
+        &'static mut InputBindings<K>,
+        &'static mut InputHandler<K>,
+        Option<&'static ClashSettings>,
+        Option<&'static ComboSettings>,
+        Option<&'static PlayerIndex>,
+        Option<&'static InputSource>,
+        Option<&'static VirtualInput>,
+        Option<&'static mut InputPlayback<K>>,
+        Option<&'static mut InputRecorder<K>>,
+        bevy::ecs::query::Has<SuppressInletEvents>,
+    ),
+    Without<DisableInputManager<K>>,
+>;
+
+#[derive(SystemParam)]
+pub(crate) struct GatherInputs<'w, 's, K: Send + Sync + 'static> {
+    time: Option<Res<'w, Time<Real>>>,
+    contexts: Res<'w, ActiveContexts>,
+    claims: Res<'w, ContextClaims>,
+    maps: ManagedMaps<'w, 's, K>,
+    devices: Devices<'w, 's>,
+    default_clash: Option<Res<'w, DefaultClashSettings>>,
+    default_combo: Option<Res<'w, DefaultComboSettings>>,
+}
+
+pub(crate) fn system_gather_button_inputs<K: InputKey + Send + Sync + 'static>(
+    mut inputs: GatherInputs<K>,
+    mut writer: MessageWriter<InletEvent<K>>,
+    mut scratch: Local<GatherScratch>,
+) {
+    let real_now = inputs.time.as_deref().map_or(Duration::ZERO, Time::elapsed);
+    let real_delta = inputs.time.as_deref().map_or(Duration::ZERO, Time::delta);
+    let default_clash = inputs
+        .default_clash
+        .as_deref()
+        .map(|settings| settings.0)
+        .unwrap_or_default();
+    let default_combo = inputs
+        .default_combo
+        .as_deref()
+        .map(|settings| settings.0)
+        .unwrap_or_default();
+
+    for (
+        mut map,
+        mut handler,
+        clash,
+        combo,
+        player,
+        source,
+        virtual_input,
+        mut playback,
+        mut recorder,
+        suppress_events,
+    ) in &mut inputs.maps
+    {
+        let source = source.copied().unwrap_or_default();
+        let Some((rank, _)) =
+            inputs
+                .contexts
+                .layer(map.context, &inputs.devices, source, virtual_input)
+        else {
+            continue;
+        };
+        let mut release_replay = false;
+        let mut replay_frame = None;
+        if let Some(playback) = playback.as_deref_mut() {
+            if playback.starting && playback.is_playing() {
+                playback.starting = false;
+                map.reset();
+            }
+            if playback.is_playing() {
+                replay_frame = playback.next_frame();
+            } else {
+                release_replay = std::mem::take(&mut playback.release_pending);
+            }
+        }
+        let delta = replay_frame.map_or(real_delta, |frame| frame.delta);
+        let now = handler.update_clock(real_now, real_delta, delta);
+        let exclusive =
+            map.mock_mode == MockMode::Exclusive || replay_frame.is_some() || release_replay;
+        let block_held =
+            handler.block_on_resume || handler.context != map.context || handler.was_exclusive;
+        handler.was_exclusive = exclusive;
+        handler.block_on_resume = false;
+        handler.context = map.context;
+        handler.processed_frame = Some(inputs.claims.frame);
+        let combo = combo.unwrap_or(&default_combo);
+        let clash = clash.unwrap_or(&default_clash);
+        if handler.update_settings(*clash, *combo) {
+            map.reset();
+        }
+        if map.changed() {
+            handler.update_list(&map.bindings);
+            let map = &mut *map;
+            map.action_combos.retain_bound(&map.bindings);
+            map.action_combos.rebuild(&map.bindings);
+        }
+        handler.tick(clash, now);
+        handler.update(block_held, |kind| {
+            let consumed = exclusive
+                || player.is_some_and(|index| inputs.claims.is_consumed(**index, rank, &kind));
+            (inputs.devices.read(kind, source, virtual_input), consumed)
+        });
+
+        if scratch.pending.len() < map.bindings.len() {
+            scratch
+                .pending
+                .resize_with(map.bindings.len(), PendingBinding::default);
+        }
+        if !exclusive {
+            gather_samples(&mut map, &mut handler, clash, combo, now, &mut scratch);
+        }
+
+        let replay_values: HashMap<&K, TriggerValue> = replay_frame
+            .iter()
+            .flat_map(|frame| frame.actions.iter())
+            .map(|(key, value)| (key, *value))
+            .collect();
+        let mut record = recorder
+            .as_ref()
+            .filter(|recorder| recorder.is_recording())
+            .map(|_| InputFrame {
+                delta,
+                actions: Vec::with_capacity(map.bindings.len()),
+            });
+        let map = &mut *map;
+        scratch.samples.clear();
+        let scratch = &mut *scratch;
+        for ((key, bind), samples) in map.bindings.iter_mut().zip(scratch.pending.iter_mut()) {
+            let raw = if exclusive {
+                bind.neutral()
+            } else {
+                samples.finish(bind, &handler, clash, combo, now)
+            };
+            let output = if replay_frame.is_some() || release_replay {
+                replay_values
+                    .get(key)
+                    .copied()
+                    .filter(|value| bind.accepts(*value))
+                    .unwrap_or_else(|| bind.neutral())
+            } else if let Some(value) = map
+                .injected
+                .get_mut(key)
+                .and_then(|injection| injection.sample(now))
+            {
+                if bind.accepts(value) {
+                    match (raw, value) {
+                        (TriggerValue::Pressed(physical), TriggerValue::Pressed(injected))
+                            if !exclusive =>
+                        {
+                            TriggerValue::Pressed(physical || injected)
+                        }
+                        _ => value,
+                    }
+                } else {
+                    raw
+                }
+            } else {
+                map.injected.shift_remove(key);
+                raw
+            };
+            if let Some(frame) = &mut record {
+                frame.actions.push((key.clone(), output));
+            }
+            let was_pressed = bind.state().pressed();
+            let pressed = match (&*bind, output) {
+                (crate::InputBinding::Action(binding), TriggerValue::Pressed(value)) => {
+                    binding.preview_pressed(value, now, release_replay)
+                }
+                _ => output.is_pressed(),
+            };
+            scratch.samples.push(ActionSample {
+                value: output,
+                was_pressed,
+                pressed,
+                direct_press_edge: pressed && !was_pressed,
+            });
+        }
+        if release_replay {
+            map.action_combos.reset();
+        } else {
+            map.action_combos
+                .resolve(&map.bindings, &mut scratch.samples, *combo, now);
+        }
+        for ((key, bind), sample) in map.bindings.iter_mut().zip(&scratch.samples) {
+            let output = sample.value;
+            let duration = match (&mut *bind, output) {
+                (crate::InputBinding::Action(binding), TriggerValue::Pressed(value)) => {
+                    binding.feed_input(value, now, release_replay)
+                }
+                (crate::InputBinding::Value(binding), TriggerValue::Value(value)) => {
+                    binding.feed_resolved(value, now)
+                }
+                (crate::InputBinding::DualValue(binding), TriggerValue::DualValue(value)) => {
+                    binding.feed_resolved(value, now)
+                }
+                _ => unreachable!("the input sample must match the binding's type"),
+            };
+            if let (Some(duration), Some(index)) = (duration, player)
+                && !suppress_events
+            {
+                writer.write(InletEvent {
+                    player: **index,
+                    kind: key.clone(),
+                    data: bind.trigger_value(),
+                    duration,
+                });
+            }
+        }
+        if let (Some(recorder), Some(frame)) = (recorder.as_deref_mut(), record) {
+            recorder.record(frame);
+        }
     }
 }
 
-fn re_check_axes(
-    bindings: &[AxisBinding],
-    indexes: &[usize],
-    mut value: f32,
-    handler: &mut InputHandler,
-) -> f32 {
-    let mut count = if value == 0. { 0 } else { 1 };
-    for i in indexes.iter() {
-        let b = &bindings[*i];
-        let v = match b.kind() {
-            AxisBindingKind::Single(bevy_input_kind) => {
-                handler.repoll(&[*bevy_input_kind]).get_value()
+#[derive(Default)]
+pub(crate) struct GatherScratch {
+    pending: Vec<PendingBinding>,
+    order: Vec<usize>,
+    samples: Vec<ActionSample>,
+}
+
+#[derive(Default)]
+struct PendingBinding {
+    pressed: bool,
+    button_repoll: Vec<usize>,
+    x: AxisSamples,
+    y: AxisSamples,
+}
+
+impl PendingBinding {
+    fn finish<K: Send + Sync + 'static>(
+        &mut self,
+        bind: &mut crate::InputBinding,
+        handler: &InputHandler<K>,
+        clash: &ClashSettings,
+        combo: &ComboSettings,
+        now: Duration,
+    ) -> TriggerValue {
+        match bind {
+            crate::InputBinding::Action(binding) => {
+                let mut pressed = self.pressed;
+                for index in self.button_repoll.drain(..) {
+                    pressed |= match &mut binding.bindings[index] {
+                        ButtonBinding::Chord(chord) => {
+                            handler.repoll(chord.kinds(), true).is_pressed()
+                        }
+                        ButtonBinding::Combo(binding) => {
+                            update_combo(binding, handler, clash.clash_strategy(), combo, now)
+                        }
+                        ButtonBinding::Single(button) => {
+                            handler.repoll(&[button.kind()], true).is_pressed()
+                        }
+                    };
+                }
+                TriggerValue::Pressed(pressed)
             }
-            AxisBindingKind::Buttons { plus, minus } => {
-                let p = if let Some(binding) = plus {
-                    let out = handler.repoll(&[binding.kind()]);
-                    pressed_to_value(binding.apply(out))
-                } else {
-                    0.
-                };
-                let m = if let Some(binding) = minus {
-                    let out = handler.repoll(&[binding.kind()]);
-                    pressed_to_value(binding.apply(out))
-                } else {
-                    0.
-                };
-                p - m
+            crate::InputBinding::Value(binding) => {
+                let value = self
+                    .x
+                    .finish(&binding.bindings, handler, binding.aggregation);
+                TriggerValue::Value(binding.modify(value))
             }
-        };
-        if v != 0. {
-            value += v;
-            count += 1;
+            crate::InputBinding::DualValue(binding) => {
+                let x = self
+                    .x
+                    .finish(&binding.x_bindings, handler, binding.aggregation);
+                let y = self
+                    .y
+                    .finish(&binding.y_bindings, handler, binding.aggregation);
+                TriggerValue::DualValue(binding.modify(Vec2::new(x, y)))
+            }
         }
     }
-    if count == 0 {
-        0.
-    } else {
-        value / (count as f32)
+}
+
+fn gather_samples<K: InputKey + Send + Sync + 'static>(
+    map: &mut InputBindings<K>,
+    handler: &mut InputHandler<K>,
+    clash: &ClashSettings,
+    combo: &ComboSettings,
+    now: Duration,
+    scratch: &mut GatherScratch,
+) {
+    let routes = AxisRoutes::resolve(map, handler, clash);
+    let immediate_axes = handler.update_routes(routes.priority.keys().cloned());
+    let mut gather = AxisGather {
+        handler,
+        routes: &routes,
+        clash,
+        immediate: &immediate_axes,
+    };
+    scratch.order.clear();
+    scratch
+        .order
+        .extend_from_slice(&gather.handler.processing_order);
+    for &index in &scratch.order {
+        let bind = &mut map.bindings[index];
+        let pending = &mut scratch.pending[index];
+        match bind {
+            crate::InputBinding::Action(binding) => {
+                pending.button_repoll.clear();
+                pending.pressed = binding.mocked
+                    || binding
+                        .mode_switch
+                        .as_ref()
+                        .is_some_and(|chord| gather.handler.chord_held(chord));
+                for (index, button) in binding.bindings.iter_mut().enumerate() {
+                    let inputs = match button {
+                        ButtonBinding::Chord(chord) if gather.handler.chord_held(chord) => {
+                            chord.kinds()
+                        }
+                        ButtonBinding::Single(button) if gather.handler.button_pressed(button) => {
+                            &[button.kind()]
+                        }
+                        ButtonBinding::Combo(binding) if !binding.bindings().is_empty() => {
+                            let expected = binding.expected_binding_mut(combo.tolerance(), now);
+                            if gather.handler.button_pressed(expected)
+                                && !routes.guards.contains_key(&expected.kind())
+                            {
+                                gather.handler.poll(&[expected.kind()], clash, true);
+                            }
+                            if !routes.guards.contains_key(&expected.kind()) {
+                                pending.button_repoll.push(index);
+                            }
+                            continue;
+                        }
+                        _ => continue,
+                    };
+                    if inputs.iter().any(|kind| {
+                        routes
+                            .guards
+                            .get(kind)
+                            .is_some_and(|&priority| priority > inputs.len())
+                    }) {
+                        continue;
+                    }
+                    if let Some(value) = gather.handler.poll(inputs, clash, true) {
+                        pending.pressed |= value.is_pressed();
+                    } else {
+                        pending.button_repoll.push(index);
+                    }
+                }
+            }
+            crate::InputBinding::Value(binding) => {
+                gather.read(&binding.bindings, binding.mock, &mut pending.x)
+            }
+            crate::InputBinding::DualValue(binding) => {
+                gather.read(&binding.x_bindings, binding.x_mock, &mut pending.x);
+                gather.read(&binding.y_bindings, binding.y_mock, &mut pending.y);
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+struct AxisRoutes {
+    priority: HashMap<BevyInputKind, usize>,
+    guards: HashMap<BevyInputKind, usize>,
+}
+
+impl AxisRoutes {
+    fn resolve<K: InputKey + Send + Sync + 'static>(
+        map: &InputBindings<K>,
+        handler: &mut InputHandler<K>,
+        clash: &ClashSettings,
+    ) -> Self {
+        let groups = || {
+            map.bindings.values().filter_map(|binding| match binding {
+                crate::InputBinding::Action(_) => None,
+                crate::InputBinding::Value(binding) => Some((binding.bindings.as_slice(), &[][..])),
+                crate::InputBinding::DualValue(binding) => {
+                    Some((binding.x_bindings.as_slice(), binding.y_bindings.as_slice()))
+                }
+            })
+        };
+        let button_clash_priority = |guard: &crate::button::ButtonChord| {
+            if clash.clash_strategy().is_disabled() {
+                return 0;
+            }
+            map.bindings
+                .values()
+                .filter_map(|binding| match binding {
+                    crate::InputBinding::Action(action) => Some(action.bindings()),
+                    _ => None,
+                })
+                .flatten()
+                .filter_map(|binding| match binding {
+                    ButtonBinding::Chord(chord)
+                        if chord.len() > guard.len() + 1
+                            && chord
+                                .kinds()
+                                .iter()
+                                .any(|kind| guard.kinds().contains(kind))
+                            && handler.chord_held(chord) =>
+                    {
+                        Some(chord.len())
+                    }
+                    _ => None,
+                })
+                .max()
+                .unwrap_or_default()
+        };
+        let mut routes = Self::default();
+        let mut still_moving = HashSet::<BevyInputKind>::new();
+        for (x, y) in groups() {
+            let axes = || x.iter().chain(y);
+            for binding in axes() {
+                if binding.wait_on_activation
+                    && binding.axis_kinds().any(|kind| handler.axis_blocked(kind))
+                {
+                    continue;
+                }
+                let Some(guard) = binding
+                    .guard
+                    .as_ref()
+                    .filter(|guard| handler.chord_held(guard) && button_clash_priority(guard) == 0)
+                else {
+                    continue;
+                };
+                for kind in binding.axis_kinds() {
+                    let priority = routes.priority.entry(kind).or_default();
+                    *priority = (*priority).max(guard.len());
+                }
+            }
+            if axes().any(|binding| {
+                binding
+                    .axis_kinds()
+                    .any(|kind| handler.raw(kind).get_value().abs() > 0.3)
+            }) {
+                still_moving.extend(
+                    axes()
+                        .filter(|axis| axis.wait_until_centered)
+                        .flat_map(AxisBinding::axis_kinds),
+                );
+            }
+        }
+        handler
+            .wait_for_center
+            .retain(|kind| still_moving.contains(kind));
+        for (x, y) in groups() {
+            let axes = || x.iter().chain(y);
+            let moving =
+                axes().any(|axis| axis.axis_kinds().any(|kind| handler.raw(kind).is_pressed()));
+            for binding in axes() {
+                if let Some(guard) = binding.guard.as_ref()
+                    && routes.allows(binding, handler)
+                {
+                    if binding.wait_until_centered
+                        && binding
+                            .axis_kinds()
+                            .any(|kind| still_moving.contains(&kind))
+                    {
+                        handler.wait_for_center.extend(binding.axis_kinds());
+                    }
+                    if moving && !clash.clash_strategy().is_disabled() {
+                        for kind in guard.kinds() {
+                            let length = routes.guards.entry(kind.clone()).or_default();
+                            *length = (*length).max(guard.len() + 1);
+                        }
+                    }
+                }
+            }
+        }
+        routes
+    }
+
+    fn allows<K: Send + Sync + 'static>(
+        &self,
+        binding: &AxisBinding,
+        handler: &InputHandler<K>,
+    ) -> bool {
+        if binding.wait_on_activation && binding.axis_kinds().any(|kind| handler.axis_blocked(kind))
+        {
+            return false;
+        }
+        if let Some(guard) = &binding.guard {
+            handler.chord_held(guard)
+                && binding
+                    .axis_kinds()
+                    .all(|kind| self.priority.get(&kind) == Some(&guard.len()))
+        } else {
+            binding.axis_kinds().all(|kind| {
+                !self.priority.contains_key(&kind) && !handler.wait_for_center.contains(&kind)
+            })
+        }
+    }
+}
+
+struct AxisGather<'a, K: Send + Sync + 'static> {
+    handler: &'a mut InputHandler<K>,
+    routes: &'a AxisRoutes,
+    clash: &'a ClashSettings,
+    immediate: &'a HashSet<BevyInputKind>,
+}
+
+impl<K: Send + Sync + 'static> AxisGather<'_, K> {
+    fn read(&mut self, bindings: &[AxisBinding], mock: Option<f32>, samples: &mut AxisSamples) {
+        samples.repoll.clear();
+        samples.sum = 0.0;
+        samples.count = 0;
+        samples.max_abs = (0.0, usize::MAX);
+        samples.push(mock.unwrap_or_default(), 0);
+        for (index, binding) in bindings.iter().enumerate() {
+            if !self.routes.allows(binding, self.handler) {
+                continue;
+            }
+            let raw = binding.guard.is_some()
+                || binding
+                    .axis_kinds()
+                    .any(|kind| self.immediate.contains(&kind));
+            let value = if raw {
+                read_axis(binding, self.handler, |handler, kind, buttons| {
+                    Some(if buttons {
+                        true.into()
+                    } else {
+                        handler.raw(kind)
+                    })
+                })
+            } else {
+                read_axis(binding, self.handler, |handler, kind, buttons| {
+                    handler.poll(&[kind], self.clash, buttons)
+                })
+            };
+            if let Some(value) = value {
+                samples.push(binding.apply(value), index + 1);
+            } else {
+                samples.repoll.push(index);
+            }
+        }
+    }
+}
+
+fn read_axis<K: Send + Sync + 'static>(
+    axis: &AxisBinding,
+    handler: &mut InputHandler<K>,
+    mut read: impl FnMut(&mut InputHandler<K>, BevyInputKind, bool) -> Option<crate::InputValue>,
+) -> Option<f32> {
+    match axis.kind() {
+        AxisBindingKind::Single(kind) => {
+            read(handler, kind.clone(), false).map(|value| value.get_value())
+        }
+        AxisBindingKind::Buttons { plus, minus } => {
+            // Poll both parts even when the first has requested a repoll.
+            let mut button = |binding: &Option<crate::button::ButtonBindingKind>| {
+                if let Some(binding) = binding
+                    .as_ref()
+                    .filter(|binding| handler.button_pressed(binding))
+                {
+                    read(handler, binding.kind(), true)
+                        .map(|value| pressed_to_value(value.is_pressed()))
+                } else {
+                    Some(0.0)
+                }
+            };
+            let positive = button(plus);
+            let negative = button(minus);
+            Some(positive? - negative?)
+        }
+    }
+}
+
+#[derive(Default)]
+struct AxisSamples {
+    sum: f32,
+    max_abs: (f32, usize),
+    count: usize,
+    repoll: Vec<usize>,
+}
+
+impl AxisSamples {
+    fn push(&mut self, value: f32, order: usize) {
+        if crate::value_to_press(value) {
+            self.sum += value;
+            self.count += 1;
+            let (strongest, prior_order) = self.max_abs;
+            if value.abs() > strongest.abs()
+                || (value.abs() == strongest.abs() && order < prior_order)
+            {
+                self.max_abs = (value, order);
+            }
+        }
+    }
+
+    fn finish<K: Send + Sync + 'static>(
+        &mut self,
+        bindings: &[AxisBinding],
+        handler: &InputHandler<K>,
+        aggregation: AxisAggregation,
+    ) -> f32 {
+        for index in 0..self.repoll.len() {
+            let binding = &bindings[self.repoll[index]];
+            let value = match binding.kind() {
+                AxisBindingKind::Single(kind) => handler
+                    .repoll(std::slice::from_ref(kind), false)
+                    .get_value(),
+                AxisBindingKind::Buttons { plus, minus } => {
+                    let pressed = |button: &Option<crate::button::ButtonBindingKind>| {
+                        pressed_to_value(button.as_ref().is_some_and(|button| {
+                            handler.button_pressed(button)
+                                && handler.repoll(&[button.kind()], true).is_pressed()
+                        }))
+                    };
+                    pressed(plus) - pressed(minus)
+                }
+            };
+            self.push(binding.apply(value), self.repoll[index] + 1);
+        }
+        match aggregation {
+            AxisAggregation::Average => self.sum / self.count.max(1) as f32,
+            AxisAggregation::MaxAbs => self.max_abs.0,
+            AxisAggregation::SumClamped => self.sum.clamp(-1.0, 1.0),
+        }
     }
 }

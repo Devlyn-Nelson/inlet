@@ -26,7 +26,7 @@ impl DerefMut for DefaultClashSettings {
 /// The settings to use for resolving clashing inputs.
 ///
 /// attach to an entity to override global clash settings.
-#[derive(Component, Clone, Copy, Debug, Default)]
+#[derive(Component, Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ClashSettings {
     strategy: ClashStrategy,
     /// Reset the chord length on tick so that smaller chords can become active
@@ -82,7 +82,7 @@ impl From<ClashStrategy> for ClashSettings {
 }
 
 /// The settings to use for resolving clashing inputs.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ClashStrategy {
     /// Does not buffer inputs, just detects clashes. Inputs that may clash will be re-checked after all inputs
     /// have had a chance to assert their priority.
@@ -94,28 +94,28 @@ pub enum ClashStrategy {
     ///
     #[default]
     Unbuffered,
-    /// Buffers inputs that can clash until a timer runs out or unpressed.
+    /// Buffers inputs shared by multiple bindings or used in a chord.
     ///
     /// # Rules
     ///
-    /// - An input will NEVER be active/shown the first frame it is pressed. Unlike Unbuffered re-checks
+    /// - A buffered input is hidden on the first frame it is pressed. Unlike Unbuffered re-checks
     ///   are not necessary because every binding will have a chance to be prioritized for chords.
     /// - If a wait duration is provided the input will be inactive/hidden to all bindings until the button has been
     ///   active for at least that long.
-    /// - If the timer runs out or the button is unpressed: the chord with the most active parts will be activated.
+    /// - When the timer runs out, the chord with the most active parts becomes eligible. A tap released before then does not activate.
     /// - If a high priority binding captures a button, that button must be released before a lower priority
     ///   binding can see it again.
     /// - If a chord has multiple buffered inputs, all inputs start times will be set the the oldest.
     BufferClashing(Option<Duration>),
-    /// Buffers all inputs until a timer runs out or unpressed.
+    /// Buffers all inputs until the configured delay elapses.
     ///
     /// # Rules
     ///
-    /// - An input will NEVER be active/shown the first frame it is pressed. Unlike Unbuffered re-checks
+    /// - A buffered input is hidden on the first frame it is pressed. Unlike Unbuffered re-checks
     ///   are not necessary because every binding will have a chance to be prioritized for chords.
     /// - If a wait duration is provided the input will be inactive/hidden to all bindings until the button has been
     ///   active for at least that long.
-    /// - If the timer runs out or the button is unpressed: the chord with the most active parts will be activated.
+    /// - When the timer runs out, the chord with the most active parts becomes eligible. A tap released before then does not activate.
     /// - If a high priority binding captures a button, that button must be released before a lower priority
     ///   binding can see it again.
     /// - If a chord has multiple buffered inputs, all inputs start times will be set the the oldest.
@@ -172,7 +172,8 @@ impl DerefMut for DefaultComboSettings {
 /// ## Tolerance
 ///
 /// The maximum allowed time between button presses before the combo resets to expecting the first button in the combo.
-#[derive(Debug, Component, Clone, Copy)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Debug, Component, Clone, Copy, PartialEq, Eq)]
 pub struct ComboSettings {
     interrupt: ComboInterruptSettings,
     tolerance: Duration,
@@ -231,7 +232,8 @@ impl Default for ComboSettings {
 }
 
 /// Rules for how to determine if a [`ButtonCombo`](crate::button::ButtonCombo) can and should be reset early.
-#[derive(Debug, Clone, Copy, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum ComboInterruptSettings {
     /// Combos don't get cancelled by incorrect inputs.
     NoBreak,
@@ -243,6 +245,7 @@ pub enum ComboInterruptSettings {
 }
 
 /// Rules for how to determine if a [`ButtonCombo`](crate::button::ButtonCombo) can progress.
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub enum ComboProgressionSettings {
     /// No progression rules are applied.
