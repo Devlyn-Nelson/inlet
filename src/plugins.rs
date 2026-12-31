@@ -21,6 +21,7 @@ use crate::{
     manager::{DisableInputManager, InputHandler},
     rebinding::capture_input,
     systems::system_gather_button_inputs,
+    text::{TextFrame, sample_context_text},
 };
 
 pub trait InputKey: Hash + Eq + Clone {}
@@ -40,6 +41,7 @@ where
                 .init_resource::<InputCapture>()
                 .init_resource::<LastInputDevice>()
                 .init_resource::<TouchFrame>()
+                .init_resource::<TextFrame>()
                 .add_message::<InletDeviceLost>()
                 .configure_sets(
                     PreUpdate,
@@ -58,7 +60,11 @@ where
                     (
                         ContextClaims::begin,
                         track_last_device.after(assign_gamepads),
-                        ((assign_gamepads, sample_touch), capture_input).chain(),
+                        (
+                            (assign_gamepads, sample_touch),
+                            (capture_input, sample_context_text),
+                        )
+                            .chain(),
                     )
                         .in_set(InputStage::Begin),
                 );

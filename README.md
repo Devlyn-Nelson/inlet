@@ -11,7 +11,7 @@ for upgrades between releases.
 
 - [Start with a map](#quick-start)
 - [Bindings and events](#bindings-and-events) and [chords and combos](#chords-and-combos)
-- [Menus, vehicles, and input contexts](#menus-vehicles-and-input-contexts)
+- [Menus, vehicles, and input contexts](#menus-vehicles-and-input-contexts) and [text fields](#chat-and-console-text)
 - [Local multiplayer and device prompts](#local-multiplayer-and-device-prompts)
 - [Rebinding and saving controls](#rebinding-and-saving-controls)
 - [Tests, AI, and replays](#tests-ai-and-replays) and [fixed ticks](#fixed-ticks-and-input-commands)
@@ -240,6 +240,9 @@ layers and need no activation.
   camera look available.
 - `push(context, false)` lets the named context and lower layers share
   inputs. Use it for an overlay that should observe a shortcut.
+- `push_exclusive(context)` suspends
+  every lower map, including unnamed maps, for all players. The context
+  can be empty. Use it for a console or another app-wide modal.
 - `remove(context)` deactivates a named layer. `pop()` removes the top
   layer. To pause all maps in a named gameplay context, remove that
   context and push it again on resume.
@@ -298,9 +301,69 @@ remove that component to resume. Use `InletSystems::<Action>::map()`
 with `run_if` to gate one action enum across entities. Both paths
 clear state and require held buttons to release on resume.
 
-Inlet contexts govern mapped actions. For chat or console fields, the
-application handles text editing, IME, and when to read Bevy's raw keyboard
-messages. Deactivate the named gameplay context while the field has focus.
+#### Chat and console text
+
+When the player opens chat, push an exclusive context in `Update` or
+after `InletSystems::All` in `PreUpdate`. This prevents movement and
+gameplay shortcuts while the field is open. Use `ContextText::read`
+in the widget to receive filtered Bevy keyboard messages. The first
+messages arrive on the next input update. An opening key such as T,
+along with any other key already held, stays filtered until release.
+The player can type with other keys immediately, and ordinary repeats
+still work after a fresh press. Give the modal its own submit or cancel
+binding, then remove its context when the player closes it.
+
+Text editing, cursor movement, clipboard, and IME belong to the widget.
+Bevy's raw keyboard messages remain available to other readers. Use
+`ContextText` for the text field so the raw opener or its repeats do
+not get inserted into the field.
+
+```rust
+use bevy::prelude::*;
+use inlet::{ActiveContexts, ContextText, InputBindings, InputContext, InputManagementPlugin};
+
+const CHAT: InputContext = InputContext("chat");
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Game { OpenChat }
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Chat { Submit }
+
+let mut app = App::new();
+app.add_plugins((
+    MinimalPlugins,
+    bevy::input::InputPlugin,
+    InputManagementPlugin::<Game>::new(),
+    InputManagementPlugin::<Chat>::new(),
+));
+app.init_resource::<Draft>().add_systems(Update, (chat_controls, read_chat).chain());
+app.world_mut().spawn((
+    InputBindings::new().with_action_binding(Game::OpenChat, KeyCode::KeyT.into()),
+    InputBindings::new().with_context(CHAT).with_action_binding(Chat::Submit, KeyCode::Enter.into()),
+));
+
+#[derive(Resource, Default)]
+struct Draft(String);
+
+fn chat_controls(
+    game: Single<&InputBindings<Game>>,
+    chat: Single<&InputBindings<Chat>>,
+    mut contexts: ResMut<ActiveContexts>,
+) {
+    if game.just_pressed(&Game::OpenChat) {
+        contexts.push_exclusive(CHAT);
+    } else if chat.just_pressed(&Chat::Submit) {
+        contexts.remove(CHAT);
+    }
+}
+
+fn read_chat(mut text: ContextText, mut draft: ResMut<Draft>) {
+    for event in text.read(CHAT) {
+        if event.state.is_pressed() && let Some(chars) = &event.text {
+            draft.0.push_str(chars);
+        }
+    }
+}
+```
 
 #### Route a stick or mouse while a button is held
 

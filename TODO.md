@@ -242,6 +242,14 @@ Goal: gameplay, menu, dialog, vehicle and similar contexts, without stale presse
     one) or touch gave input last for each player, and that changes only when the kind or the gamepad does. A UI can
     then show the glyphs for it. Stick drift, small mouse motion and injected or replayed input must not switch it,
     so axes need a threshold. Add a way to get an action's bindings for one device.
+- [x] **Text fields during play** (wanted by voxture, 2026-12-30, for chat or a console). The application owns layout,
+  cursor editing, pasting, and input methods.
+  - [x] `ActiveContexts::push_exclusive` suspends every lower input map, including unnamed maps. A console can use
+    an empty context and leave the gameplay layer registered below it.
+  - [x] `ContextText` delivers Bevy keyboard messages for the active context. It filters keys held at activation,
+    including their repeats, until each key is released. The raw messages remain available to other Bevy readers.
+  - [x] Regression tests cover holding T to open a field, typing other keys while T is held, pressing two keys on
+    the opening update, and keeping Enter out of gameplay after submitting chat.
 - [x] **Menu-friendly conditions:** key repeat / auto-repeat for navigation (`RepeatAfter { delay, rate }`). Holding
   down on the d-pad or stick should step through a list. Add a stick-as-d-pad helper with hysteresis
   (press at 0.5, release at 0.3).
