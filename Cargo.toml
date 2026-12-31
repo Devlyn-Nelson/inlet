@@ -20,10 +20,14 @@ version = "0.20.0"
 default-features = false
 features = ["keyboard", "mouse", "gamepad", "touch"]
 
+[target.'cfg(target_os = "linux")'.dependencies]
+gilrs = { version = "0.11.2", optional = true }
+
 [features]
 testing = []
 serde = ["dep:serde", "dep:bevy_input", "indexmap/serde"]
 inlet_log = ["bevy/bevy_log"]
+xbox_fallback = ["dep:gilrs"]
 
 examples = ["bevy/2d", "bevy/3d", "bevy/ui"]
 

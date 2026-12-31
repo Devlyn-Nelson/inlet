@@ -8,7 +8,7 @@ from reading the code.
 
 ## 0.8 status
 
-The bug fixes and features in sections 0–3 and 5–8 are implemented. The review notes retain the original reproductions;
+The bug fixes and features in sections 0–3 and 5–8 are implemented. Sections 9–11 are implemented locally. The upstream mapping report is pending. The review notes retain the original reproductions;
 their source locations refer to the code at the time of the review.
 
 - [ ] Publish 0.8 after all remaining tasks are complete and publication is approved. The package version is set locally to 0.8.0.
@@ -42,6 +42,12 @@ described once, in its section; this list only gives the order. Add a regression
 5. **Axes that change action while a button is held:** section 7. It shares the consumption rules of step 4.
 6. **Release 0.8 (approval pending).** voxture can then move its menu, navigation and Back actions over, and stop clearing Bevy's raw input.
 7. **Hot-swapping maps and rebinding:** section 2, for a Controls tab in voxture's settings.
+
+Added 2026-12-30, from using voxture's bindings menu with a gamepad. They come before the rest that is open:
+
+- **Capture for a bindings menu:** section 9.
+- **Bindings that change while held:** section 10.
+- **Gamepads without a mapping:** section 11.
 
 After that:
 
@@ -433,3 +439,41 @@ From voxture's plan (its `plan/14-dependencies.md`). Not needed before its netwo
 - [x] **Input as commands:** turn a player's action states into serializable per-player commands that a server and
   client prediction can replay. The snapshot in 3.3 and the injection in 3.1 are most of this.
 - [x] **Headless:** run without input devices or Bevy's `InputPlugin`, whose resources the gather system requires today.
+
+---
+
+## 9. Feature: capturing any input for a bindings menu
+
+Wanted by voxture (2026-12-30), after its bindings menu was used with a real gamepad. `InputCapture` reports the next
+input of any device, but the menu had to correct or refuse what it got (`capture` in voxture's `src/ui/bindings.rs`).
+
+- [x] **Say what is wanted:** a request with the device (keyboard and mouse, gamepad, touch) and the form (button, axis or
+  either). Skip other inputs and keep waiting, so that a menu does not have to refuse them and start again.
+- [x] **A trigger is one input.** It is reported as an analog value and as a button, and the button counts as pressed later:
+  with a capture threshold of 0.55 and Bevy's 0.75, a slow pull gives `Axis(GamepadButton(LeftTrigger2))` and a fast one
+  the button. voxture refused the first for an action such as Aim. Return the form that was asked for, and only once
+  the button is pressed. Otherwise the menu's own trigger binding sees the rest of the pull as a new press.
+- [x] **Return a binding, not only the input:** a `ButtonBindingKind` for a button request, with the direction of a stick
+  (`AxisPress::Stick`) and a threshold for other axes. Today a stick gives only its axis, which does not say up or
+  down, and as a button it presses at any value that is not zero.
+- [x] **Axes that do not rest at zero:** some gamepads report triggers from -1 to 1. Compare with the value at the start of
+  the capture instead of with zero.
+- [x] **Cancel inputs** in the request (such as Escape), told apart from a captured input.
+- [x] **Which gamepad** the input came from, for local multiplayer.
+- [x] Tests: a slow and a fast pull, one let go of half way, both directions of a stick, a filtered device, and cancelling.
+
+## 10. Bindings that change while their input is held
+
+- [x] **Do not press again:** `replace_bindings` and registering a binding reset its state, so an input that is still held
+  is a new press. In voxture a held A flipped a setting on every frame, since each change of a setting registered the
+  maps again (cause read from the code, not reproduced here). voxture now registers only what changed. Keep the state
+  of a binding that is equal, and wait for the release of the held inputs of one that is not. Reproduce it first.
+
+## 11. Gamepads without a mapping
+
+- [x] **Correct Xbox gamepads that `gilrs` does not know.** With an Elite 2 of newer firmware (`045e:0b00`, version `0516`)
+  on Linux, Bevy reports X as `North` and Y as `West`, and the triggers as the axes `LeftZ` and `RightZ`. Move
+  voxture's workaround here (`XboxPadPlugin` in its `src/input/pads.rs`), behind a feature if it needs `gilrs` itself.
+- [ ] Report the missing mapping to [gilrs upstream](https://gitlab.com/gilrs-project/gilrs/-/issues).
+  The local workaround is covered by simulated input. An upstream report still needs a GitLab session and, for a
+  database entry, the full controller GUID and mapping captured from the affected hardware.

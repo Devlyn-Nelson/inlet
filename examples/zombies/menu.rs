@@ -2,9 +2,12 @@ use std::time::Duration;
 
 use bevy::prelude::*;
 use inlet::{
-    ActiveContexts, BevyButtonKind, BevyInputKind, InletEvent, InputBinding, InputBindings,
-    InputCapture,
-    button::{BevyAxisButton, ButtonBinding, ButtonEventBinding, StickDirection},
+    ActiveContexts, BevyAxisKind, BevyButtonKind, BevyInputKind, CaptureForm, CaptureOptions,
+    CaptureResult, CapturedBinding, InletEvent, InputBinding, InputBindings, InputCapture,
+    button::{
+        AxisPress, BevyAxisButton, ButtonBinding, ButtonBindingKind, ButtonEventBinding,
+        StickDirection,
+    },
 };
 
 use super::{ARENA, Action, PAUSE_MENU, Player, Scout, controls};
@@ -65,9 +68,29 @@ impl ControlsMenu {
 }
 
 pub fn primary_label(map: &InputBindings<Action>, action: Action) -> String {
-    primary_binding(map, action)
-        .and_then(|binding| binding.input_kinds().into_iter().next())
-        .map_or_else(|| "Unbound".into(), |kind| kind.to_string())
+    match primary_binding(map, action) {
+        Some(ButtonBinding::Single(button)) => button_label(button),
+        Some(binding) => binding
+            .input_kinds()
+            .into_iter()
+            .next()
+            .map_or_else(|| "Unbound".into(), |kind| kind.to_string()),
+        None => "Unbound".into(),
+    }
+}
+
+fn button_label(button: &ButtonBindingKind) -> String {
+    let kind = button.kind();
+    if let ButtonBindingKind::Axis(axis) = button
+        && let AxisPress::Stick(direction) = axis.press_rule()
+    {
+        let sign = match direction {
+            StickDirection::Positive => "+",
+            StickDirection::Negative => "−",
+        };
+        return format!("{kind} {sign}");
+    }
+    kind.to_string()
 }
 
 fn primary_binding(map: &InputBindings<Action>, action: Action) -> Option<&ButtonBinding> {
@@ -197,22 +220,33 @@ pub(super) fn update(
 
     let (action, label) = REBINDABLE[menu.selected];
     if menu.capturing {
-        if let Some(kind) = capture.take() {
+        let result = capture.take_result();
+        if matches!(result, Some(CaptureResult::Cancelled { .. })) {
+            menu.capturing = false;
+            menu.notice.clear();
+        }
+        if let Some(CaptureResult::Captured {
+            binding: CapturedBinding::Button(button),
+            ..
+        }) = result
+        {
+            let kind = button.kind();
+            let display = button_label(&button);
             if capturable(&kind) {
-                replace_primary(&mut arena_input, action, kind.clone().into());
+                replace_primary(&mut arena_input, action, ButtonBinding::Single(button));
                 menu.capturing = false;
                 let shared = arena_input
                     .conflicts()
                     .iter()
                     .any(|(input, _)| *input == kind);
                 menu.notice = if shared {
-                    format!("{label} uses {kind}, shared with another action.")
+                    format!("{label} uses {display}, shared with another action.")
                 } else {
-                    format!("{label} uses {kind}.")
+                    format!("{label} uses {display}.")
                 };
             } else {
-                capture.begin_for(entity, 0.5);
-                menu.notice = "Choose an unreserved keyboard, mouse, or gamepad button.".into();
+                begin_capture(&mut capture, entity);
+                menu.notice = "Choose a key, mouse button, or controller input.".into();
             }
         }
         return;
@@ -225,7 +259,7 @@ pub(super) fn update(
     }
     let (action, label) = REBINDABLE[menu.selected];
     if pause_input.just_pressed(&PauseAction::Confirm) {
-        capture.begin_for(entity, 0.5);
+        begin_capture(&mut capture, entity);
         menu.capturing = true;
         menu.notice.clear();
     } else if pause_input.just_pressed(&PauseAction::Reset)
@@ -234,6 +268,17 @@ pub(super) fn update(
         replace_primary(&mut arena_input, action, binding);
         menu.notice = format!("{label} restored.");
     }
+}
+
+fn begin_capture(capture: &mut InputCapture, entity: Entity) {
+    capture.begin_for_with(
+        entity,
+        CaptureOptions {
+            form: CaptureForm::Button,
+            cancel: vec![KeyCode::Escape.into(), GamepadButton::Select.into()],
+            ..CaptureOptions::default()
+        },
+    );
 }
 
 fn capturable(kind: &BevyInputKind) -> bool {
@@ -245,7 +290,10 @@ fn capturable(kind: &BevyInputKind) -> bool {
         BevyInputKind::Button(BevyButtonKind::GamepadButton(button)) => {
             !matches!(button, GamepadButton::Select | GamepadButton::LeftTrigger)
         }
-        BevyInputKind::Button(BevyButtonKind::MouseButton(_)) => true,
+        BevyInputKind::Button(BevyButtonKind::MouseButton(_))
+        | BevyInputKind::Axis(BevyAxisKind::GamepadAxis(_) | BevyAxisKind::GamepadButton(_)) => {
+            true
+        }
         _ => false,
     }
 }

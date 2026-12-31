@@ -465,32 +465,83 @@ fn jump_prompt(
 }
 ```
 
-### Rebinding and saving controls
+#### Linux Xbox controller fallback
 
-For a “press a key” screen, call `InputCapture::begin_for` with the
-target entity and an axis threshold. Capture uses the entity's source
-settings, including virtual inputs. `begin` listens across physical
-devices. Keep polling `is_waiting` or `take` in later updates. Inputs
-held during the first sample must release before they can be captured.
-Call `cancel` if the player backs out.
-
-Use `register_action_binding` to replace a button action in one step,
-or `get_binding_mut` to edit a single alternative and keep its other
-inputs and event condition. `replace_bindings` swaps a whole layout,
-`remove_binding` unbinds one action, and `clear` removes all bindings.
-Use `conflicts()` to list physical inputs shared by multiple actions.
-A game can flag a conflict in the UI and let the player choose what to
-keep.
+Enable `xbox_fallback` and install `XboxPadPlugin` alongside Bevy's
+gamepad backend if your game supports Xbox pads that Linux's gilrs
+backend sees without a controller mapping. The plugin corrects X and Y
+and converts fallback trigger axes into Bevy's standard analog trigger
+buttons. An analog throttle or camera binding can read
+`BevyAxisKind::GamepadButton(GamepadButton::RightTrigger2)` as its axis.
+Already-mapped controllers continue to use their own mapping.
 
 ```rust
-use inlet::{BevyInputKind, InputBindings, InputCapture, button::ButtonBinding};
+use bevy::{input::InputPlugin, prelude::*};
+use inlet::XboxPadPlugin;
+
+let mut app = App::new();
+app.add_plugins((MinimalPlugins, InputPlugin, XboxPadPlugin));
+// A graphical game can add XboxPadPlugin alongside DefaultPlugins instead.
+```
+
+### Rebinding and saving controls
+
+A controls screen can ask for a controller button for Jump, a mouse
+or stick axis for Look, or either form for a general-purpose remap.
+Start the request with `InputCapture::begin_for_with` and
+`CaptureOptions`. The target entity's `InputSource` determines which
+devices and virtual inputs are available. Use `begin_with` for a request
+across physical devices. Device and form filters leave the request
+waiting when another input arrives.
+
+Poll `InputCapture::take_result` in later updates. A captured button
+is ready to bind, including a stick's direction or another axis's
+threshold. The result identifies the physical gamepad when there is one.
+Cancel buttons such as Escape produce a distinct result even when a
+different device family is selected, as long as the target's sources
+allow Escape. Call `cancel` to dismiss the request from your UI.
+
+The first sample establishes which buttons are held and where axes
+rest. For example, an unmapped trigger that idles at -1 must move away
+from that value. When Bevy exposes a trigger as both a button and an
+analog value, capture waits for its digital press and returns the
+requested form. An unrestricted request prefers the button.
+
+```rust
+use bevy::prelude::{Entity, KeyCode};
+use inlet::{CaptureForm, CaptureOptions, CaptureResult, CapturedBinding,
+    InputBindings, InputCapture, InputDeviceKind, button::ButtonBinding};
+
+fn start_jump_capture(capture: &mut InputCapture, player: Entity) {
+    capture.begin_for_with(player, CaptureOptions {
+        device: Some(InputDeviceKind::Gamepad),
+        form: CaptureForm::Button,
+        cancel: vec![KeyCode::Escape.into()],
+        ..CaptureOptions::default()
+    });
+}
 
 fn apply_jump_capture(capture: &mut InputCapture, bindings: &mut InputBindings<&'static str>) {
-    if let Some(input @ BevyInputKind::Button(_)) = capture.take() {
-        bindings.register_action_binding("jump", ButtonBinding::from(input).into());
+    if let Some(CaptureResult::Captured { binding: CapturedBinding::Button(button), .. }) =
+        capture.take_result()
+    {
+        bindings.register_action_binding("jump", ButtonBinding::Single(button).into());
     }
 }
 ```
+
+For a simple prompt that accepts anything, `begin` and `begin_for`
+start unfiltered requests, and `take` returns the physical input kind.
+
+Use `register_action_binding` to replace a button action in one step,
+or `get_binding_mut` to edit a single alternative and keep its other
+inputs and event condition. `replace_bindings` swaps a whole layout.
+Registration and replacement preserve equal bindings and their current
+state. Changed bindings in a running map wait for held physical inputs
+to release. For example, rebuilding a settings layout while A is held
+won't toggle the setting again. `remove_binding` unbinds one action
+and `clear` removes all bindings. Use `conflicts()` to list physical
+inputs shared by multiple actions and let the player choose what to keep.
 
 With `serde`, save action keys and their `InputBinding` values, for
 example as a list of key/binding pairs in your settings file. Restore
@@ -637,6 +688,7 @@ The application selects the destination and owns tick ordering.
 | `serde` | Serialize built-in bindings, action snapshots, scripts, and tick commands. |
 | `testing` | Enable the deterministic test helpers. |
 | `inlet_log` | Enable input diagnostics, including messages about unbound action lookups. |
+| `xbox_fallback` | Enable `XboxPadPlugin` for unmapped Xbox pads on Linux. |
 | `examples` | Enable Bevy's rendering and UI features for the graphical examples. |
 
 ### Examples

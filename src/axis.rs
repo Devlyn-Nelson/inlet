@@ -559,7 +559,7 @@ impl From<(BevyInputKind, BevyInputKind)> for AxisBinding {
 
 /// How multiple nonzero samples for one axis are combined.
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-#[derive(Clone, Copy, Debug, Default, Reflect)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Reflect)]
 pub enum AxisAggregation {
     /// Averages the nonzero samples.
     #[default]
@@ -572,7 +572,8 @@ pub enum AxisAggregation {
 
 /// Common event conditions for scalar and dual-axis bindings.
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-#[derive(Clone, Copy, Debug, Default, Reflect)]
+#[allow(unpredictable_function_pointer_comparisons)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Reflect)]
 #[reflect(opaque)]
 pub enum AxisEvent<T: Clone + Send + Sync + 'static> {
     /// Resolve and store the axis value for polling.
@@ -606,7 +607,7 @@ impl<T: Copy + Default + PartialEq + Send + Sync + 'static> AxisEvent<T> {
 }
 
 /// The state of a [`ValueBinding`]. Mostly used to easily convert axis-like states to a button like state.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct ValueState {
     pub(crate) previous: f32,
     /// The last value feed into this binding.
@@ -715,7 +716,7 @@ impl ValueState {
 /// value from the axis and returns an [`Option<T>`]. If returned option is `Some` the value will be sent as
 /// a [`Message`](bevy::prelude::Message).
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-#[derive(Debug, Reflect)]
+#[derive(Clone, Debug, Reflect)]
 pub struct ValueBinding {
     #[cfg_attr(feature = "serde", serde(default))]
     pub(crate) aggregation: AxisAggregation,
@@ -731,6 +732,14 @@ pub struct ValueBinding {
 }
 
 impl ValueBinding {
+    pub(crate) fn same_binding(&self, other: &Self) -> bool {
+        self.aggregation == other.aggregation
+            && self.bindings == other.bindings
+            && self.mod_stack == other.mod_stack
+            && self.event_trigger == other.event_trigger
+            && self.mock == other.mock
+    }
+
     pub fn with_aggregation(mut self, aggregation: AxisAggregation) -> Self {
         self.aggregation = aggregation;
         self
@@ -872,7 +881,7 @@ impl From<Vec<AxisBinding>> for ValueBinding {
 }
 
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-#[derive(Debug, Reflect)]
+#[derive(Clone, Debug, Reflect)]
 pub struct DualValueBinding {
     #[cfg_attr(feature = "serde", serde(default))]
     pub(crate) aggregation: AxisAggregation,
@@ -900,6 +909,18 @@ pub struct DualValueBinding {
     pub(crate) y_mock: Option<f32>,
 }
 impl DualValueBinding {
+    pub(crate) fn same_binding(&self, other: &Self) -> bool {
+        self.aggregation == other.aggregation
+            && self.radial_dead_zone == other.radial_dead_zone
+            && self.x_bindings == other.x_bindings
+            && self.y_bindings == other.y_bindings
+            && self.x_mod_stack == other.x_mod_stack
+            && self.y_mod_stack == other.y_mod_stack
+            && self.event_trigger == other.event_trigger
+            && self.x_mock == other.x_mock
+            && self.y_mock == other.y_mock
+    }
+
     pub fn with_aggregation(mut self, aggregation: AxisAggregation) -> Self {
         self.aggregation = aggregation;
         self

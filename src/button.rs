@@ -38,6 +38,8 @@ pub enum AxisPress {
     Negative,
     /// Press when the axis is greater than or equal to the threshold.
     Threshold(f32),
+    /// Press when the axis is less than or equal to the threshold.
+    AtMost(f32),
     Stick(StickDirection),
     #[cfg_attr(feature = "serde", serde(skip))]
     Custom(fn(f32) -> bool),
@@ -52,6 +54,16 @@ pub enum StickDirection {
 }
 
 impl BevyAxisButton {
+    /// Returns the analog source used by this button.
+    pub fn axis(&self) -> BevyAxisKind {
+        self.axis
+    }
+
+    /// Returns the threshold or direction used to recognize a press.
+    pub fn press_rule(&self) -> AxisPress {
+        self.press
+    }
+
     pub fn new(axis: impl Into<BevyAxisKind>, press: AxisPress) -> Self {
         Self {
             axis: axis.into(),
@@ -87,6 +99,7 @@ impl BevyAxisButton {
             AxisPress::Positive => value > 0.0,
             AxisPress::Negative => value < 0.0,
             AxisPress::Threshold(threshold) => value >= threshold,
+            AxisPress::AtMost(threshold) => value <= threshold,
             AxisPress::Stick(StickDirection::Positive) => value >= 0.5,
             AxisPress::Stick(StickDirection::Negative) => value <= -0.5,
             AxisPress::Custom(predicate) => predicate(value),
@@ -627,7 +640,7 @@ impl ActionableState {
 
 /// An Action or Button with an [`ActionableState`], one or many [`ButtonBinding`], and a [`ButtonEventBinding`].
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-#[derive(Debug, Reflect)]
+#[derive(Clone, Debug, Reflect)]
 pub struct ActionBinding {
     pub(crate) bindings: Vec<ButtonBinding>,
     pub(crate) event: ButtonEventBinding,
@@ -645,6 +658,31 @@ pub struct ActionBinding {
 }
 
 impl ActionBinding {
+    pub(crate) fn same_binding(&self, other: &Self) -> bool {
+        let same_event = match (&self.event, &other.event) {
+            (
+                ButtonEventBinding::WhenPressedFor(a, _),
+                ButtonEventBinding::WhenPressedFor(b, _),
+            ) => a == b,
+            (a, b) => a == b,
+        };
+        same_event
+            && self.mocked == other.mocked
+            && self.mode_switch == other.mode_switch
+            && self.auto_hold == other.auto_hold
+            && self.bindings.len() == other.bindings.len()
+            && self
+                .bindings
+                .iter()
+                .zip(&other.bindings)
+                .all(|(a, b)| match (a, b) {
+                    (ButtonBinding::Combo(a), ButtonBinding::Combo(b)) => {
+                        a.bindings() == b.bindings()
+                    }
+                    (a, b) => a == b,
+                })
+    }
+
     /// Returns all possible [`BevyInputKind`] that are associated with this input.
     pub fn input_kinds(&self) -> Vec<BevyInputKind> {
         let mut out = Vec::default();
@@ -873,7 +911,7 @@ impl From<ButtonCombo> for ActionBinding {
 
 /// Determines when an [`ActionBinding`] emits an [`crate::InletEvent`] message.
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-#[derive(Clone, Debug, Reflect)]
+#[derive(Clone, Debug, PartialEq, Reflect)]
 pub enum ButtonEventBinding {
     /// When the state transitions to `JustPressed`.
     WhenPressed,

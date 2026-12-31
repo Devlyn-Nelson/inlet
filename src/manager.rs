@@ -570,6 +570,35 @@ impl<K: Send + Sync + 'static> InputHandler<K> {
             .is_some_and(|state| state.consumed || state.captured_axis)
     }
 
+    pub(crate) fn binding_held(&self, binding: &InputBinding) -> bool {
+        let button_held = |button: &ButtonBindingKind| {
+            self.clashables
+                .get(&button.kind())
+                .is_some_and(|state| state.test_button(button, false))
+        };
+        let axis_held = |axis: &crate::axis::AxisBinding| {
+            axis.button_predicates().any(button_held)
+                || axis.axis_kinds().any(|kind| match kind {
+                    BevyInputKind::Axis(crate::BevyAxisKind::MouseAxis(_)) => false,
+                    kind => self.raw(kind).get_value().abs() > 0.3,
+                })
+        };
+        match binding {
+            InputBinding::Action(action) => action
+                .bindings()
+                .iter()
+                .flat_map(|binding| binding.buttons())
+                .chain(action.mode_switch.iter().flat_map(|chord| chord.bindings()))
+                .any(button_held),
+            InputBinding::Value(value) => value.bindings().iter().any(axis_held),
+            InputBinding::DualValue(value) => value
+                .x_bindings()
+                .iter()
+                .chain(value.y_bindings())
+                .any(axis_held),
+        }
+    }
+
     pub(crate) fn chord_held(&self, chord: &crate::button::ButtonChord) -> bool {
         !chord.is_empty()
             && chord

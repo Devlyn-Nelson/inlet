@@ -461,32 +461,86 @@
 //! }
 //! ```
 //!
-//! ## Rebinding and saving controls
+//! ### Linux Xbox controller fallback
 //!
-//! For a “press a key” screen, call [`InputCapture::begin_for`] with the
-//! target entity and an axis threshold. Capture uses the entity's source
-//! settings, including virtual inputs. `begin` listens across physical
-//! devices. Keep polling `is_waiting` or `take` in later updates. Inputs
-//! held during the first sample must release before they can be captured.
-//! Call `cancel` if the player backs out.
-//!
-//! Use `register_action_binding` to replace a button action in one step,
-//! or `get_binding_mut` to edit a single alternative and keep its other
-//! inputs and event condition. `replace_bindings` swaps a whole layout,
-//! `remove_binding` unbinds one action, and `clear` removes all bindings.
-//! Use `conflicts()` to list physical inputs shared by multiple actions.
-//! A game can flag a conflict in the UI and let the player choose what to
-//! keep.
+//! Enable `xbox_fallback` and install `XboxPadPlugin` alongside Bevy's
+//! gamepad backend if your game supports Xbox pads that Linux's gilrs
+//! backend sees without a controller mapping. The plugin corrects X and Y
+//! and converts fallback trigger axes into Bevy's standard analog trigger
+//! buttons. An analog throttle or camera binding can read
+//! `BevyAxisKind::GamepadButton(GamepadButton::RightTrigger2)` as its axis.
+//! Already-mapped controllers continue to use their own mapping.
 //!
 //! ```rust
-//! use inlet::{BevyInputKind, InputBindings, InputCapture, button::ButtonBinding};
+//! # #[cfg(feature = "xbox_fallback")]
+//! # {
+//! use bevy::{input::InputPlugin, prelude::*};
+//! use inlet::XboxPadPlugin;
+//!
+//! let mut app = App::new();
+//! app.add_plugins((MinimalPlugins, InputPlugin, XboxPadPlugin));
+//! // A graphical game can add XboxPadPlugin alongside DefaultPlugins instead.
+//! # }
+//! ```
+//!
+//! ## Rebinding and saving controls
+//!
+//! A controls screen can ask for a controller button for Jump, a mouse
+//! or stick axis for Look, or either form for a general-purpose remap.
+//! Start the request with [`InputCapture::begin_for_with`] and
+//! [`CaptureOptions`]. The target entity's `InputSource` determines which
+//! devices and virtual inputs are available. Use `begin_with` for a request
+//! across physical devices. Device and form filters leave the request
+//! waiting when another input arrives.
+//!
+//! Poll [`InputCapture::take_result`] in later updates. A captured button
+//! is ready to bind, including a stick's direction or another axis's
+//! threshold. The result identifies the physical gamepad when there is one.
+//! Cancel buttons such as Escape produce a distinct result even when a
+//! different device family is selected, as long as the target's sources
+//! allow Escape. Call `cancel` to dismiss the request from your UI.
+//!
+//! The first sample establishes which buttons are held and where axes
+//! rest. For example, an unmapped trigger that idles at -1 must move away
+//! from that value. When Bevy exposes a trigger as both a button and an
+//! analog value, capture waits for its digital press and returns the
+//! requested form. An unrestricted request prefers the button.
+//!
+//! ```rust
+//! use bevy::prelude::{Entity, KeyCode};
+//! use inlet::{CaptureForm, CaptureOptions, CaptureResult, CapturedBinding,
+//!     InputBindings, InputCapture, InputDeviceKind, button::ButtonBinding};
+//!
+//! fn start_jump_capture(capture: &mut InputCapture, player: Entity) {
+//!     capture.begin_for_with(player, CaptureOptions {
+//!         device: Some(InputDeviceKind::Gamepad),
+//!         form: CaptureForm::Button,
+//!         cancel: vec![KeyCode::Escape.into()],
+//!         ..CaptureOptions::default()
+//!     });
+//! }
 //!
 //! fn apply_jump_capture(capture: &mut InputCapture, bindings: &mut InputBindings<&'static str>) {
-//!     if let Some(input @ BevyInputKind::Button(_)) = capture.take() {
-//!         bindings.register_action_binding("jump", ButtonBinding::from(input).into());
+//!     if let Some(CaptureResult::Captured { binding: CapturedBinding::Button(button), .. }) =
+//!         capture.take_result()
+//!     {
+//!         bindings.register_action_binding("jump", ButtonBinding::Single(button).into());
 //!     }
 //! }
 //! ```
+//!
+//! For a simple prompt that accepts anything, `begin` and `begin_for`
+//! start unfiltered requests, and `take` returns the physical input kind.
+//!
+//! Use `register_action_binding` to replace a button action in one step,
+//! or `get_binding_mut` to edit a single alternative and keep its other
+//! inputs and event condition. `replace_bindings` swaps a whole layout.
+//! Registration and replacement preserve equal bindings and their current
+//! state. Changed bindings in a running map wait for held physical inputs
+//! to release. For example, rebuilding a settings layout while A is held
+//! won't toggle the setting again. `remove_binding` unbinds one action
+//! and `clear` removes all bindings. Use `conflicts()` to list physical
+//! inputs shared by multiple actions and let the player choose what to keep.
 //!
 //! With `serde`, save action keys and their [`InputBinding`] values, for
 //! example as a list of key/binding pairs in your settings file. Restore
@@ -636,6 +690,7 @@
 //! | `serde` | Serialize built-in bindings, action snapshots, scripts, and tick commands. |
 //! | `testing` | Enable the deterministic test helpers. |
 //! | `inlet_log` | Enable input diagnostics, including messages about unbound action lookups. |
+//! | `xbox_fallback` | Enable `XboxPadPlugin` for unmapped Xbox pads on Linux. |
 //! | `examples` | Enable Bevy's rendering and UI features for the graphical examples. |
 //!
 //! ## Examples
@@ -690,6 +745,10 @@ pub mod axis;
 pub mod button;
 mod context;
 pub use context::{ActiveContexts, InletSet, InletSystems, InputContext};
+#[cfg(feature = "xbox_fallback")]
+mod xbox;
+#[cfg(feature = "xbox_fallback")]
+pub use xbox::XboxPadPlugin;
 mod devices;
 pub use devices::{
     AutoAssignGamepad, GamepadSelection, InletDeviceLost, InputSource, TouchAxis, VirtualInput,
@@ -702,7 +761,7 @@ mod text;
 pub use text::ContextText;
 mod injection;
 mod rebinding;
-pub use rebinding::InputCapture;
+pub use rebinding::{CaptureForm, CaptureOptions, CaptureResult, CapturedBinding, InputCapture};
 pub mod manager;
 #[cfg(feature = "testing")]
 pub mod testing;
@@ -732,6 +791,7 @@ use bevy::{
         mouse::MouseButton,
     },
     math::Vec2,
+    platform::collections::HashSet,
     prelude::{Component, Message, Reflect},
 };
 
@@ -932,7 +992,7 @@ impl From<MouseButton> for BevyInputKind {
 
 /// Generic binding for an input.
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-#[derive(Debug, Reflect)]
+#[derive(Clone, Debug, Reflect)]
 pub enum InputBinding {
     Action(ActionBinding),
     Value(ValueBinding),
@@ -940,6 +1000,27 @@ pub enum InputBinding {
 }
 
 impl InputBinding {
+    fn same_binding(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Action(a), Self::Action(b)) => a.same_binding(b),
+            (Self::Value(a), Self::Value(b)) => a.same_binding(b),
+            (Self::DualValue(a), Self::DualValue(b)) => a.same_binding(b),
+            _ => false,
+        }
+    }
+
+    fn reset(&mut self) {
+        match self {
+            Self::Action(binding) => binding.reset(),
+            Self::Value(binding) => binding.state = Default::default(),
+            Self::DualValue(binding) => {
+                binding.state = Default::default();
+                binding.x_state = Default::default();
+                binding.y_state = Default::default();
+            }
+        }
+    }
+
     /// Sets the binding to have a pressed value by default.
     pub fn mock_press(&mut self, pressed: bool) {
         match self {
@@ -1113,6 +1194,8 @@ pub fn pressed_to_value(pressed: bool) -> f32 {
 pub struct InputBindings<K: Send + Sync + 'static> {
     pub(crate) bindings: IndexMap<K, InputBinding>,
     pub(crate) changed: bool,
+    pub(crate) sampled: bool,
+    pub(crate) rebound: HashSet<usize>,
     pub(crate) context: Option<InputContext>,
     pub(crate) mock_mode: MockMode,
     pub(crate) injected: IndexMap<K, injection::PendingInjection>,
@@ -1137,6 +1220,8 @@ where
         Self {
             bindings: IndexMap::default(),
             changed: true,
+            sampled: false,
+            rebound: HashSet::default(),
             context: None,
             mock_mode: MockMode::default(),
             injected: IndexMap::new(),
@@ -1166,32 +1251,49 @@ where
     pub(crate) fn reset(&mut self) {
         self.changed = true;
         self.action_combos.reset();
-        for binding in self.bindings.values_mut() {
-            match binding {
-                InputBinding::Action(binding) => binding.reset(),
-                InputBinding::Value(binding) => binding.state = Default::default(),
-                InputBinding::DualValue(binding) => {
-                    binding.state = Default::default();
-                    binding.x_state = Default::default();
-                    binding.y_state = Default::default();
+        self.bindings.values_mut().for_each(InputBinding::reset);
+    }
+
+    /// Replaces the bindings in iterator order. Equal bindings retain their
+    /// state, and changed bindings wait for held physical inputs to release.
+    /// Semantic injections for changed or removed actions are cleared.
+    pub fn replace_bindings(&mut self, bindings: impl IntoIterator<Item = (K, InputBinding)>) {
+        let mut next: IndexMap<_, _> = bindings.into_iter().collect();
+        let mut rebound = HashSet::default();
+        for (index, (key, binding)) in next.iter_mut().enumerate() {
+            if let Some((old_index, _, previous)) = self.bindings.get_full_mut(key)
+                && previous.same_binding(binding)
+            {
+                std::mem::swap(binding, previous);
+                if self.rebound.contains(&old_index) {
+                    rebound.insert(index);
+                }
+            } else {
+                binding.reset();
+                self.injected.shift_remove(key);
+                if self.sampled {
+                    rebound.insert(index);
                 }
             }
         }
-    }
-
-    /// Replaces the bindings in iterator order and resets sampled and injected input.
-    ///
-    /// Context membership and the map's mock mode are preserved. An action combo
-    /// remains registered if its output is still a button and all steps are mapped.
-    pub fn replace_bindings(&mut self, bindings: impl IntoIterator<Item = (K, InputBinding)>) {
-        self.bindings = bindings.into_iter().collect();
-        self.injected.clear();
-        self.reset();
+        self.bindings = next;
+        self.rebound = rebound;
+        self.injected
+            .retain(|key, _| self.bindings.contains_key(key));
+        self.changed = true;
     }
 
     /// Removes an action binding and any injection targeting that action.
     pub fn remove_binding(&mut self, action: &K) -> Option<InputBinding> {
         self.injected.shift_remove(action);
+        if let Some(index) = self.bindings.get_index_of(action) {
+            self.rebound = self
+                .rebound
+                .drain()
+                .filter(|&old| old != index)
+                .map(|old| if old > index { old - 1 } else { old })
+                .collect();
+        }
         let removed = self.bindings.shift_remove(action);
         self.changed |= removed.is_some();
         removed
@@ -1200,6 +1302,7 @@ where
     /// Removes every binding and clears semantic injections.
     pub fn clear(&mut self) {
         self.bindings.clear();
+        self.rebound.clear();
         self.injected.clear();
         self.changed = true;
     }
@@ -1264,11 +1367,30 @@ where
         state
     }
 
-    /// Adds a binding or returns the binding it replaced. Clears any injection for this action.
-    pub fn register_binding(&mut self, name: K, bindings: InputBinding) -> Option<InputBinding> {
+    /// Adds a binding or returns the binding it replaced.
+    ///
+    /// Equal bindings preserve their state. A changed binding in a running
+    /// map waits for held physical inputs to release and clears prior injection.
+    pub fn register_binding(
+        &mut self,
+        name: K,
+        mut bindings: InputBinding,
+    ) -> Option<InputBinding> {
+        if let Some(old) = self
+            .bindings
+            .get(&name)
+            .filter(|old| old.same_binding(&bindings))
+        {
+            return Some(old.clone());
+        }
         self.changed = true;
         self.injected.shift_remove(&name);
-        self.bindings.insert(name, bindings)
+        bindings.reset();
+        let (index, previous) = self.bindings.insert_full(name, bindings);
+        if self.sampled {
+            self.rebound.insert(index);
+        }
+        previous
     }
     /// Map an action to a [`InputBinding::Action`].
     pub fn register_action_binding(

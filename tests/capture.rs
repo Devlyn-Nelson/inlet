@@ -1,0 +1,229 @@
+use bevy::{
+    input::{
+        InputPlugin,
+        gamepad::{RawGamepadAxisChangedEvent, RawGamepadButtonChangedEvent, RawGamepadEvent},
+    },
+    prelude::*,
+};
+use inlet::{
+    BevyAxisKind, CaptureForm, CaptureOptions, CaptureResult, CapturedBinding, InputBindings,
+    InputCapture, InputDeviceKind, InputManagementPlugin,
+    button::{AxisPress, BevyAxisButton, StickDirection},
+};
+
+fn app() -> App {
+    let mut app = App::new();
+    app.add_plugins((
+        MinimalPlugins,
+        InputPlugin,
+        InputManagementPlugin::<u8>::new(),
+    ));
+    app
+}
+
+fn begin(app: &mut App, form: CaptureForm) {
+    app.world_mut()
+        .resource_mut::<InputCapture>()
+        .begin_with(CaptureOptions {
+            form,
+            axis_threshold: 0.55,
+            ..CaptureOptions::default()
+        });
+    app.update();
+}
+
+fn trigger(app: &mut App, pad: Entity, value: f32) {
+    app.world_mut()
+        .write_message(RawGamepadEvent::Button(RawGamepadButtonChangedEvent::new(
+            pad,
+            GamepadButton::LeftTrigger2,
+            value,
+        )));
+    app.update();
+}
+
+fn axis(app: &mut App, pad: Entity, axis: GamepadAxis, value: f32) {
+    app.world_mut()
+        .write_message(RawGamepadEvent::Axis(RawGamepadAxisChangedEvent::new(
+            pad, axis, value,
+        )));
+    app.update();
+}
+
+fn taken(app: &mut App) -> Option<CaptureResult> {
+    app.world_mut().resource_mut::<InputCapture>().take_result()
+}
+
+#[test]
+fn slow_and_fast_triggers_wait_for_the_digital_press_in_every_form() {
+    for form in [CaptureForm::Button, CaptureForm::Axis, CaptureForm::Either] {
+        for slow in [true, false] {
+            let mut app = app();
+            let pad = app.world_mut().spawn(Gamepad::default()).id();
+            begin(&mut app, form);
+            if slow {
+                for value in [0.35, 0.60, 0.72, 0.0, 0.65] {
+                    trigger(&mut app, pad, value);
+                    assert_eq!(taken(&mut app), None);
+                    assert!(app.world().resource::<InputCapture>().is_waiting());
+                }
+            }
+            trigger(&mut app, pad, 0.9);
+            let binding = if form == CaptureForm::Axis {
+                CapturedBinding::Axis(BevyAxisKind::GamepadButton(GamepadButton::LeftTrigger2))
+            } else {
+                CapturedBinding::Button(GamepadButton::LeftTrigger2.into())
+            };
+            assert_eq!(
+                taken(&mut app),
+                Some(CaptureResult::Captured {
+                    binding,
+                    gamepad: Some(pad)
+                })
+            );
+            trigger(&mut app, pad, 1.0);
+            assert_eq!(taken(&mut app), None);
+        }
+    }
+}
+
+#[test]
+fn stick_capture_keeps_the_direction_and_digital_threshold() {
+    for (value, direction) in [
+        (0.8, StickDirection::Positive),
+        (-0.8, StickDirection::Negative),
+    ] {
+        let mut app = app();
+        let pad = app.world_mut().spawn(Gamepad::default()).id();
+        begin(&mut app, CaptureForm::Button);
+        axis(&mut app, pad, GamepadAxis::LeftStickY, value);
+        assert_eq!(
+            taken(&mut app),
+            Some(CaptureResult::Captured {
+                binding: CapturedBinding::Button(
+                    BevyAxisButton::stick_as_dpad(GamepadAxis::LeftStickY, direction).into(),
+                ),
+                gamepad: Some(pad),
+            })
+        );
+    }
+}
+
+#[test]
+fn an_axis_resting_at_minus_one_must_move_past_its_own_baseline() {
+    let mut app = app();
+    let pad = app.world_mut().spawn(Gamepad::default()).id();
+    axis(&mut app, pad, GamepadAxis::LeftZ, -1.0);
+    begin(&mut app, CaptureForm::Button);
+    axis(&mut app, pad, GamepadAxis::LeftZ, -0.7);
+    assert_eq!(taken(&mut app), None);
+    axis(&mut app, pad, GamepadAxis::LeftZ, -0.3);
+    assert_eq!(
+        taken(&mut app),
+        Some(CaptureResult::Captured {
+            binding: CapturedBinding::Button(
+                BevyAxisButton::new(GamepadAxis::LeftZ, AxisPress::Threshold(-1.0 + 0.55),).into()
+            ),
+            gamepad: Some(pad),
+        })
+    );
+}
+
+#[test]
+fn device_and_form_filters_keep_waiting_and_cancel_takes_priority() {
+    let mut app = app();
+    let pad = app.world_mut().spawn(Gamepad::default()).id();
+    app.world_mut()
+        .resource_mut::<InputCapture>()
+        .begin_with(CaptureOptions {
+            device: Some(InputDeviceKind::Gamepad),
+            form: CaptureForm::Axis,
+            cancel: vec![KeyCode::Escape.into()],
+            ..CaptureOptions::default()
+        });
+    app.update();
+    app.world_mut()
+        .resource_mut::<ButtonInput<KeyCode>>()
+        .press(KeyCode::KeyE);
+    app.world_mut()
+        .get_mut::<Gamepad>(pad)
+        .unwrap()
+        .digital_mut()
+        .press(GamepadButton::South);
+    app.update();
+    assert_eq!(taken(&mut app), None);
+    assert!(app.world().resource::<InputCapture>().is_waiting());
+
+    app.world_mut()
+        .resource_mut::<ButtonInput<KeyCode>>()
+        .press(KeyCode::Escape);
+    axis(&mut app, pad, GamepadAxis::RightStickX, 0.8);
+    assert_eq!(
+        taken(&mut app),
+        Some(CaptureResult::Cancelled {
+            button: KeyCode::Escape.into(),
+            gamepad: None,
+        })
+    );
+    assert!(!app.world().resource::<InputCapture>().is_waiting());
+}
+
+#[test]
+fn capture_tracks_each_physical_pad_instead_of_averaging_axis_values() {
+    let mut app = app();
+    let first = app.world_mut().spawn(Gamepad::default()).id();
+    let second = app.world_mut().spawn(Gamepad::default()).id();
+    let player = app
+        .world_mut()
+        .spawn((
+            InputBindings::<u8>::new(),
+            inlet::InputSource {
+                gamepads: inlet::GamepadSelection::One(second),
+                ..inlet::InputSource::default()
+            },
+        ))
+        .id();
+    app.world_mut()
+        .resource_mut::<InputCapture>()
+        .begin_for_with(
+            player,
+            CaptureOptions {
+                device: Some(InputDeviceKind::Gamepad),
+                form: CaptureForm::Axis,
+                ..CaptureOptions::default()
+            },
+        );
+    app.update();
+    axis(&mut app, first, GamepadAxis::LeftStickX, -0.8);
+    assert_eq!(taken(&mut app), None);
+    axis(&mut app, second, GamepadAxis::LeftStickX, 0.8);
+    assert_eq!(
+        taken(&mut app),
+        Some(CaptureResult::Captured {
+            binding: CapturedBinding::Axis(GamepadAxis::LeftStickX.into()),
+            gamepad: Some(second),
+        })
+    );
+}
+
+#[test]
+fn an_axis_request_rearms_after_releasing_a_trigger_that_was_already_down() {
+    let mut app = app();
+    let pad = app.world_mut().spawn(Gamepad::default()).id();
+    trigger(&mut app, pad, 0.85);
+    begin(&mut app, CaptureForm::Axis);
+    trigger(&mut app, pad, 1.0);
+    assert_eq!(taken(&mut app), None);
+    trigger(&mut app, pad, 0.0);
+    assert_eq!(taken(&mut app), None);
+    trigger(&mut app, pad, 0.8);
+    assert_eq!(
+        taken(&mut app),
+        Some(CaptureResult::Captured {
+            binding: CapturedBinding::Axis(BevyAxisKind::GamepadButton(
+                GamepadButton::LeftTrigger2
+            )),
+            gamepad: Some(pad),
+        })
+    );
+}

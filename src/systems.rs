@@ -172,6 +172,12 @@ pub(crate) fn system_gather_button_inputs<K: InputKey + Send + Sync + 'static>(
             (inputs.devices.read(kind, source, virtual_input), consumed)
         });
 
+        let bindings = &mut *map;
+        bindings.sampled = true;
+        bindings
+            .rebound
+            .retain(|&index| handler.binding_held(&bindings.bindings[index]));
+
         if scratch.pending.len() < map.bindings.len() {
             scratch
                 .pending
@@ -196,8 +202,13 @@ pub(crate) fn system_gather_button_inputs<K: InputKey + Send + Sync + 'static>(
         let map = &mut *map;
         scratch.samples.clear();
         let scratch = &mut *scratch;
-        for ((key, bind), samples) in map.bindings.iter_mut().zip(scratch.pending.iter_mut()) {
-            let raw = if exclusive {
+        for (index, ((key, bind), samples)) in map
+            .bindings
+            .iter_mut()
+            .zip(scratch.pending.iter_mut())
+            .enumerate()
+        {
+            let raw = if exclusive || map.rebound.contains(&index) {
                 bind.neutral()
             } else {
                 samples.finish(bind, &handler, clash, combo, now)
@@ -365,6 +376,9 @@ fn gather_samples<K: InputKey + Send + Sync + 'static>(
         .order
         .extend_from_slice(&gather.handler.processing_order);
     for &index in &scratch.order {
+        if map.rebound.contains(&index) {
+            continue;
+        }
         let bind = &mut map.bindings[index];
         let pending = &mut scratch.pending[index];
         match bind {
@@ -436,13 +450,19 @@ impl AxisRoutes {
         clash: &ClashSettings,
     ) -> Self {
         let groups = || {
-            map.bindings.values().filter_map(|binding| match binding {
-                crate::InputBinding::Action(_) => None,
-                crate::InputBinding::Value(binding) => Some((binding.bindings.as_slice(), &[][..])),
-                crate::InputBinding::DualValue(binding) => {
-                    Some((binding.x_bindings.as_slice(), binding.y_bindings.as_slice()))
-                }
-            })
+            map.bindings
+                .values()
+                .enumerate()
+                .filter(|(index, _)| !map.rebound.contains(index))
+                .filter_map(|(_, binding)| match binding {
+                    crate::InputBinding::Action(_) => None,
+                    crate::InputBinding::Value(binding) => {
+                        Some((binding.bindings.as_slice(), &[][..]))
+                    }
+                    crate::InputBinding::DualValue(binding) => {
+                        Some((binding.x_bindings.as_slice(), binding.y_bindings.as_slice()))
+                    }
+                })
         };
         let button_clash_priority = |guard: &crate::button::ButtonChord| {
             if clash.clash_strategy().is_disabled() {
@@ -450,7 +470,9 @@ impl AxisRoutes {
             }
             map.bindings
                 .values()
-                .filter_map(|binding| match binding {
+                .enumerate()
+                .filter(|(index, _)| !map.rebound.contains(index))
+                .filter_map(|(_, binding)| match binding {
                     crate::InputBinding::Action(action) => Some(action.bindings()),
                     _ => None,
                 })
