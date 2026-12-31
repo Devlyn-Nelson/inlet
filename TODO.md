@@ -460,6 +460,10 @@ input of any device, but the menu had to correct or refuse what it got (`capture
   the capture instead of with zero.
 - [x] **Cancel inputs** in the request (such as Escape), told apart from a captured input.
 - [x] **Which gamepad** the input came from, for local multiplayer.
+- [x] **Ignore mouse and touch motion for a button** (found when voxture moved to it, 2026-12-30): nudging the mouse while
+  the menu waited for a key bound "Mouse X". The scroll wheel still counts, with its direction.
+- [x] **Do not capture the release of the button that started the request** (found in voxture, 2026-12-30): A opens the
+  prompt and is still held, its analog value was taken for the resting one, and letting go of it bound A.
 - [x] Tests: a slow and a fast pull, one let go of half way, both directions of a stick, a filtered device, and cancelling.
 
 ## 10. Bindings that change while their input is held

@@ -2,12 +2,15 @@ use bevy::{
     input::{
         InputPlugin,
         gamepad::{RawGamepadAxisChangedEvent, RawGamepadButtonChangedEvent, RawGamepadEvent},
+        mouse::{MouseMotion, MouseScrollUnit, MouseWheel},
+        touch::TouchPhase,
     },
     prelude::*,
 };
 use inlet::{
     BevyAxisKind, CaptureForm, CaptureOptions, CaptureResult, CapturedBinding, InputBindings,
     InputCapture, InputDeviceKind, InputManagementPlugin,
+    axis::MouseAxis,
     button::{AxisPress, BevyAxisButton, StickDirection},
 };
 
@@ -166,6 +169,78 @@ fn device_and_form_filters_keep_waiting_and_cancel_takes_priority() {
         })
     );
     assert!(!app.world().resource::<InputCapture>().is_waiting());
+}
+
+/// The button that starts a request in a menu is held when it starts, and let go of after.
+#[test]
+fn releasing_the_button_that_started_a_request_is_not_captured() {
+    for form in [CaptureForm::Button, CaptureForm::Axis, CaptureForm::Either] {
+        let mut app = app();
+        let pad = app.world_mut().spawn(Gamepad::default()).id();
+        let press = |app: &mut App, button, value| {
+            app.world_mut().write_message(RawGamepadEvent::Button(
+                RawGamepadButtonChangedEvent::new(pad, button, value),
+            ));
+            app.update();
+        };
+        press(&mut app, GamepadButton::South, 1.0);
+        begin(&mut app, form);
+        for value in [1.0, 0.0, 0.0] {
+            press(&mut app, GamepadButton::South, value);
+            assert_eq!(taken(&mut app), None, "{form:?}");
+        }
+        assert!(app.world().resource::<InputCapture>().is_waiting());
+        // It can still be bound with a new press, and so can another.
+        press(&mut app, GamepadButton::South, 1.0);
+        let Some(CaptureResult::Captured { binding, .. }) = taken(&mut app) else {
+            panic!("{form:?}");
+        };
+        assert_eq!(
+            binding,
+            if form == CaptureForm::Axis {
+                CapturedBinding::Axis(GamepadButton::South.into())
+            } else {
+                CapturedBinding::Button(GamepadButton::South.into())
+            }
+        );
+    }
+}
+
+#[test]
+fn a_button_request_ignores_mouse_motion_but_takes_the_wheel() {
+    let mut app = app();
+    begin(&mut app, CaptureForm::Button);
+    app.world_mut().write_message(MouseMotion {
+        delta: Vec2::new(4.0, -7.0),
+    });
+    app.update();
+    assert_eq!(taken(&mut app), None);
+    assert!(app.world().resource::<InputCapture>().is_waiting());
+
+    app.world_mut().write_message(MouseWheel {
+        unit: MouseScrollUnit::Line,
+        x: 0.0,
+        y: -1.0,
+        window: Entity::PLACEHOLDER,
+        phase: TouchPhase::Moved,
+    });
+    app.update();
+    assert_eq!(
+        taken(&mut app),
+        Some(CaptureResult::Captured {
+            binding: CapturedBinding::Button(
+                BevyAxisButton::new(MouseAxis::ScrollY, AxisPress::AtMost(-0.55)).into()
+            ),
+            gamepad: None,
+        })
+    );
+
+    begin(&mut app, CaptureForm::Axis);
+    app.world_mut().write_message(MouseMotion {
+        delta: Vec2::new(4.0, 0.0),
+    });
+    app.update();
+    assert!(taken(&mut app).is_some());
 }
 
 #[test]

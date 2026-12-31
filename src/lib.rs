@@ -491,7 +491,9 @@
 //! [`CaptureOptions`]. The target entity's `InputSource` determines which
 //! devices and virtual inputs are available. Use `begin_with` for a request
 //! across physical devices. Device and form filters leave the request
-//! waiting when another input arrives.
+//! waiting when another input arrives. A button request also ignores mouse
+//! and touch motion, so a nudged mouse doesn't end a prompt for a key. The
+//! scroll wheel still counts as a button, with its direction.
 //!
 //! Poll [`InputCapture::take_result`] in later updates. A captured button
 //! is ready to bind, including a stick's direction or another axis's

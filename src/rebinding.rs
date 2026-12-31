@@ -1,7 +1,7 @@
 //! Capture physical or virtual inputs for a controls editor.
 
 use bevy::{
-    input::gamepad::{GamepadAxis, GamepadButton, GamepadInput},
+    input::gamepad::{GamepadAxis, GamepadInput},
     platform::collections::{HashMap, HashSet},
     prelude::{Entity, Query, ResMut, Resource},
 };
@@ -28,7 +28,8 @@ pub enum CaptureForm {
 pub struct CaptureOptions {
     /// Restrict candidates to this device family, or use all enabled families.
     pub device: Option<InputDeviceKind>,
-    /// Select digital buttons, axes, or either.
+    /// Select digital buttons, axes, or either. A button request ignores mouse and touch
+    /// motion, but accepts the scroll wheel.
     pub form: CaptureForm,
     /// Minimum movement from an axis's initial sample. Relative inputs use zero.
     pub axis_threshold: f32,
@@ -174,15 +175,9 @@ struct AxisSample {
     gamepad: Option<Entity>,
     axis: BevyAxisKind,
     value: f32,
-    // Analog readings of digital triggers must wait for Bevy's digital edge.
-    trigger_pressed: Option<bool>,
-}
-
-fn is_trigger(button: GamepadButton) -> bool {
-    matches!(
-        button,
-        GamepadButton::LeftTrigger2 | GamepadButton::RightTrigger2
-    )
+    // The analog reading of a button, such as a trigger, must wait for Bevy's digital edge. It rests
+    // at zero, so a button that is held when a request starts isn't captured on its release.
+    button_pressed: Option<bool>,
 }
 
 fn is_stick(axis: BevyAxisKind) -> bool {
@@ -203,7 +198,7 @@ impl CaptureRequest {
             gamepad,
             axis,
             value,
-            trigger_pressed,
+            button_pressed,
         } = sample;
         if !value.is_finite() {
             return None;
@@ -221,7 +216,7 @@ impl CaptureRequest {
         let state = self.axes.entry((gamepad, axis)).or_insert_with(|| {
             let rest = if relative
                 || stick
-                || trigger_pressed.is_some()
+                || button_pressed.is_some()
                 || (trigger_axis && value > threshold)
                 || self.initialized
             {
@@ -230,7 +225,7 @@ impl CaptureRequest {
                 value
             };
             let held = !self.initialized
-                && (trigger_pressed.unwrap_or(false)
+                && (button_pressed.unwrap_or(false)
                     || !relative && (value - rest).abs() > threshold);
             AxisBaseline { rest, held }
         });
@@ -239,12 +234,12 @@ impl CaptureRequest {
         }
         let delta = value - state.rest;
         if state.held {
-            state.held = trigger_pressed.unwrap_or(false) || delta.abs() > threshold;
+            state.held = button_pressed.unwrap_or(false) || delta.abs() > threshold;
             return None;
         }
         if !self.initialized
             || delta.abs() <= threshold
-            || trigger_pressed == Some(false)
+            || button_pressed == Some(false)
             || self
                 .options
                 .device
@@ -256,8 +251,16 @@ impl CaptureRequest {
         if self.options.form != CaptureForm::Button {
             return Some(CapturedBinding::Axis(axis));
         }
-        // The digital trigger sample supplies the actual standard button binding.
-        if trigger_pressed.is_some() {
+        // The digital sample supplies the actual standard button binding.
+        if button_pressed.is_some() {
+            return None;
+        }
+        // Moving the pointer is not a press. It would end most requests for a key by accident.
+        if matches!(
+            axis,
+            BevyAxisKind::MouseAxis(MouseAxis::MotionX | MouseAxis::MotionY)
+                | BevyAxisKind::TouchAxis(_)
+        ) {
             return None;
         }
         let press = if stick {
@@ -312,7 +315,7 @@ pub(crate) fn capture_input(
                 gamepad: None,
                 axis: axis.into(),
                 value: devices.read(axis.into(), source, None).get_value(),
-                trigger_pressed: None,
+                button_pressed: None,
             });
         }
     }
@@ -329,7 +332,7 @@ pub(crate) fn capture_input(
                 gamepad: None,
                 axis: axis.into(),
                 value: devices.read(axis.into(), source, None).get_value(),
-                trigger_pressed: None,
+                button_pressed: None,
             });
         }
     }
@@ -342,19 +345,16 @@ pub(crate) fn capture_input(
                 .map(|&button| (Some(entity), button.into())),
         );
         for &input in pad.get_analog_axes() {
-            let (axis, trigger_pressed) = match input {
+            let (axis, button_pressed) = match input {
                 GamepadInput::Axis(axis) => (axis.into(), None),
-                GamepadInput::Button(button) => (
-                    button.into(),
-                    is_trigger(button).then(|| pad.pressed(button)),
-                ),
+                GamepadInput::Button(button) => (button.into(), Some(pad.pressed(button))),
             };
             if let Some(value) = pad.get(input) {
                 axes.push(AxisSample {
                     gamepad: Some(entity),
                     axis,
                     value,
-                    trigger_pressed,
+                    button_pressed,
                 });
             }
         }
@@ -384,8 +384,8 @@ pub(crate) fn capture_input(
             .then_some(axis)
         }));
         for axis in virtual_axes {
-            let trigger_pressed = match axis {
-                BevyAxisKind::GamepadButton(button) if is_trigger(button) => {
+            let button_pressed = match axis {
+                BevyAxisKind::GamepadButton(button) => {
                     Some(buttons.contains(&(None, button.into())))
                 }
                 _ => None,
@@ -400,7 +400,7 @@ pub(crate) fn capture_input(
                 gamepad: None,
                 axis,
                 value,
-                trigger_pressed,
+                button_pressed,
             });
         }
     }
