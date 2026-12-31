@@ -74,6 +74,7 @@ impl Display for InputStateKind {
 
 #[derive(Debug, Default)]
 struct InputState {
+    priority: u8,
     /// The last frame this was updated by a poll call.
     frame: usize,
     /// The actual state.
@@ -702,11 +703,32 @@ impl<K: Send + Sync + 'static> InputHandler<K> {
     pub(crate) fn update(
         &mut self,
         block_held: bool,
-        mut read: impl FnMut(BevyInputKind) -> (InputValue, Taken),
+        mut read: impl FnMut(BevyInputKind) -> (InputValue, Taken, u8),
     ) {
         self.newly_pressed.clear();
         for (kind, state) in &mut self.clashables {
-            let (raw, taken) = read(kind.clone());
+            let (raw, taken, priority) = read(kind.clone());
+            // A shorter, higher-priority chord can take over a held input.
+            // Drop the old length without restarting a running buffer.
+            if priority > state.priority {
+                match &mut state.kind {
+                    InputStateKind::Active {
+                        chord_len,
+                        last_chord_len,
+                    }
+                    | InputStateKind::Buffered {
+                        chord_len,
+                        last_chord_len,
+                        ..
+                    } => {
+                        *chord_len = 0;
+                        *last_chord_len = 0;
+                    }
+                    InputStateKind::Clashing(len) => *len = 0,
+                    InputStateKind::Inactive => {}
+                }
+            }
+            state.priority = priority;
             let consumed = taken != Taken::No;
             let block = block_held || taken == Taken::UntilReleased;
             state.captured_axis = raw.get_value().abs() > 0.3 && (state.captured_axis || block);

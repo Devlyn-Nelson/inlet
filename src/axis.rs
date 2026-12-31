@@ -361,6 +361,8 @@ impl AxisBinding {
     ///
     /// With [`AxisBindingKind::Buttons`] this makes a chord of an end of the axis: `X` while LB
     /// is held is LB + X, and hides shorter bindings on both like any other chord.
+    /// The guard's priority applies to the whole binding. An ordered guard
+    /// requires its own buttons in order before the axis can contribute.
     pub fn while_held(mut self, chord: ButtonChord) -> Self {
         self.guard = Some(chord);
         self

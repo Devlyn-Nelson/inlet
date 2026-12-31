@@ -422,3 +422,194 @@ fn a_similar_end_of_an_axis_is_off() {
     set(&mut app, RB, true);
     assert_eq!(zoom(&app), -1.0);
 }
+
+#[test]
+fn priority_beats_length_across_shared_contexts_even_after_a_longer_chord_activated() {
+    let (mut app, id) = app(Some(ContextPriority::Shared), false);
+    let mut base = app.world_mut().get_mut::<InputBindings<Base>>(id).unwrap();
+    base.register_action_binding(
+        Base::Chord,
+        ButtonChord::new(vec![LB.into(), X.into(), KeyCode::KeyY.into()]).into(),
+    );
+    app.world_mut()
+        .get_mut::<InputBindings<Top>>(id)
+        .unwrap()
+        .register_action_binding(
+            Top::Chord,
+            ButtonChord::new(vec![LB.into(), RB.into()])
+                .with_priority(3)
+                .into(),
+        );
+    app.update();
+    for key in [LB, X, KeyCode::KeyY] {
+        set(&mut app, key, true);
+    }
+    assert!(pressed(&app, id)[2]);
+    set(&mut app, RB, true);
+    assert!(pressed(&app, id)[4]);
+    assert!(!pressed(&app, id)[2]);
+}
+
+#[test]
+fn equal_priority_keeps_shared_chords_and_higher_priority_wins_even_with_clashes_disabled() {
+    let (mut app, id) = app(Some(ContextPriority::Shared), false);
+    app.insert_resource(DefaultClashSettings(ClashStrategy::Disabled.into()));
+    for key in [LB, X, RB] {
+        set(&mut app, key, true);
+    }
+    assert_eq!(pressed(&app, id), [true; 5]);
+    let mut base = app.world_mut().get_mut::<InputBindings<Base>>(id).unwrap();
+    *base.get_binding_mut(&Base::Chord).unwrap() = inlet::InputBinding::Action(
+        ButtonChord::new(vec![LB.into(), X.into()])
+            .with_priority(5)
+            .into(),
+    );
+    app.update();
+    assert_eq!(pressed(&app, id), [false, false, true, false, false]);
+}
+
+#[test]
+fn ordered_chord_requires_fresh_suffix_after_wrong_order_or_lost_prefix() {
+    let (mut app, id) = app(Some(ContextPriority::Shared), false);
+    app.world_mut()
+        .get_mut::<InputBindings<Top>>(id)
+        .unwrap()
+        .register_action_binding(
+            Top::Chord,
+            ButtonChord::ordered(vec![LB.into(), RB.into()]).into(),
+        );
+    app.update();
+    set(&mut app, RB, true);
+    set(&mut app, LB, true);
+    assert!(!pressed(&app, id)[4]);
+    set(&mut app, RB, false);
+    set(&mut app, RB, true);
+    assert!(pressed(&app, id)[4]);
+    set(&mut app, LB, false);
+    set(&mut app, LB, true);
+    assert!(!pressed(&app, id)[4]);
+}
+
+#[test]
+fn simultaneous_ordered_press_requires_repress_if_the_last_button_is_shared() {
+    for shared in [false, true] {
+        let (mut app, id) = app(Some(ContextPriority::Shared), false);
+        app.world_mut()
+            .get_mut::<InputBindings<Top>>(id)
+            .unwrap()
+            .register_action_binding(
+                Top::Chord,
+                ButtonChord::ordered(vec![LB.into(), RB.into()])
+                    .with_priority(2)
+                    .into(),
+            );
+        app.update();
+        if shared {
+            app.world_mut()
+                .get_mut::<InputBindings<Base>>(id)
+                .unwrap()
+                .register_action_binding(
+                    Base::Chord,
+                    ButtonChord::new(vec![X.into(), RB.into()]).into(),
+                );
+            app.update();
+            set(&mut app, X, true);
+        }
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .press(LB);
+        set(&mut app, RB, true);
+        assert_eq!(pressed(&app, id)[4], !shared);
+        set(&mut app, RB, false);
+        set(&mut app, RB, true);
+        assert!(pressed(&app, id)[4]);
+    }
+}
+
+#[cfg(feature = "serde")]
+#[test]
+fn configured_chords_round_trip_and_legacy_arrays_keep_defaults() {
+    let buttons = vec![LB.into(), X.into()];
+    let legacy = serde_json::to_string(&buttons).unwrap();
+    assert_eq!(
+        serde_json::from_str::<ButtonChord>(&legacy).unwrap(),
+        ButtonChord::new(buttons.clone())
+    );
+    let ordered = ButtonChord::ordered(buttons).with_priority(5);
+    let data = serde_json::to_string(&ordered).unwrap();
+    assert_eq!(serde_json::from_str::<ButtonChord>(&data).unwrap(), ordered);
+}
+
+#[test]
+fn a_defeated_chord_does_not_claim_its_other_buttons() {
+    let (mut app, id) = app(Some(ContextPriority::Shared), false);
+    app.world_mut().entity_mut(id).insert(
+        InputBindings::new()
+            .with_context(BASE)
+            .with_action_binding(
+                Base::Chord,
+                ButtonChord::new(vec![LB.into(), X.into()])
+                    .with_priority(3)
+                    .into(),
+            )
+            .with_action_binding(
+                Base::X,
+                ButtonChord::new(vec![X.into(), RB.into()])
+                    .with_priority(2)
+                    .into(),
+            )
+            .with_action_binding(
+                Base::Lb,
+                ButtonChord::new(vec![RB.into(), KeyCode::KeyY.into()]).into(),
+            ),
+    );
+    app.update();
+    for key in [LB, X, RB, KeyCode::KeyY] {
+        set(&mut app, key, true);
+    }
+    let base = app.world().get::<InputBindings<Base>>(id).unwrap();
+    assert!(base.pressed(&Base::Chord));
+    assert!(!base.pressed(&Base::X));
+    assert!(base.pressed(&Base::Lb));
+}
+
+#[test]
+fn ordered_guards_require_a_fresh_press_for_contexts_and_axes() {
+    let (mut app, id) = app(None, false);
+    app.add_plugins(InputManagementPlugin::<View>::new());
+    let guard = ButtonChord::ordered(vec![LB.into(), RB.into()]);
+    app.world_mut()
+        .resource_mut::<ActiveContexts>()
+        .push_while_held(TOP, false, guard.clone());
+    app.world_mut().entity_mut(id).insert((
+        InputBindings::new()
+            .with_context(TOP)
+            .with_action_binding(Top::Lb, KeyCode::KeyY.into()),
+        InputBindings::new().with_value_binding(
+            View::Zoom,
+            ValueBinding::from_bindings(vec![
+                AxisBinding::buttons_optional(Some(X.into()), None)
+                    .while_held(guard.with_priority(2)),
+            ]),
+        ),
+    ));
+    let zoom = |app: &App| {
+        app.world()
+            .get::<InputBindings<View>>(id)
+            .unwrap()
+            .get_value(&View::Zoom)
+    };
+    set(&mut app, RB, true);
+    set(&mut app, LB, true);
+    set(&mut app, X, true);
+    set(&mut app, KeyCode::KeyY, true);
+    assert!(!pressed(&app, id)[3]);
+    assert_eq!(zoom(&app), 0.0);
+    set(&mut app, KeyCode::KeyY, false);
+    set(&mut app, RB, false);
+    set(&mut app, RB, true);
+    set(&mut app, KeyCode::KeyY, true);
+    assert!(pressed(&app, id)[3]);
+    assert_eq!(zoom(&app), 1.0);
+    assert!(!pressed(&app, id)[2]);
+}

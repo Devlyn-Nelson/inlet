@@ -36,7 +36,7 @@ pub enum ContextPriority {
     #[default]
     Shared,
     /// Takes a button from lower layers while one of its own bindings uses it, and the axes
-    /// that it binds. A longer chord still wins, whichever layer it is on, so LB + X below
+    /// that it binds. At equal priority a longer chord still wins, so LB + X below
     /// works although this layer binds LB alone. Lower layers get a button that is still held
     /// back as soon as this layer stops using it.
     OverwriteExact,
@@ -87,23 +87,6 @@ struct ContextLayer {
     generation: u64,
 }
 
-impl ContextLayer {
-    fn is_held(
-        &self,
-        devices: &Devices,
-        source: InputSource,
-        virtual_input: Option<&VirtualInput>,
-    ) -> bool {
-        self.guard.as_ref().is_none_or(|chord| {
-            !chord.is_empty()
-                && chord
-                    .bindings()
-                    .iter()
-                    .all(|button| button.apply(devices.read(button.kind(), source, virtual_input)))
-        })
-    }
-}
-
 impl ActiveContexts {
     /// Activates this context and optionally consumes its bound inputs for
     /// lower layers belonging to the same player.
@@ -152,6 +135,9 @@ impl ActiveContexts {
 
     /// Registers a layer that is active only while the map's sources supply the chord.
     ///
+    /// An ordered chord requires the listed press order. The `consume` flag controls
+    /// which of the layer’s bindings take inputs from lower layers.
+    ///
     /// With consumption enabled, this lets a temporary vehicle or drone map take
     /// over the axes it binds while the rest of the player's controls stay available.
     pub fn push_while_held(&mut self, context: InputContext, consume: bool, chord: ButtonChord) {
@@ -188,13 +174,19 @@ impl ActiveContexts {
             .skip(self.exclusive_index().unwrap_or(0))
     }
 
-    pub(crate) fn text_contexts(
-        &self,
-        devices: &Devices,
-    ) -> impl Iterator<Item = (InputContext, u64)> {
-        self.visible()
-            .filter(move |(_, layer)| layer.is_held(devices, InputSource::default(), None))
-            .map(|(_, layer)| (layer.context, layer.generation))
+    pub(crate) fn text_contexts<'a>(
+        &'a self,
+        devices: &'a Devices,
+        claims: &'a mut ContextClaims,
+    ) -> impl Iterator<Item = (InputContext, u64)> + 'a {
+        self.visible().filter_map(move |(_, layer)| {
+            let active = layer.guard.as_ref().is_none_or(|chord| {
+                claims.sample_order(OrderKey::Layer(None, layer.generation), chord, |button| {
+                    button.apply(devices.read(button.kind(), InputSource::default(), None))
+                })
+            });
+            active.then_some((layer.context, layer.generation))
+        })
     }
 
     pub(crate) fn text_generation(&self, context: InputContext) -> Option<u64> {
@@ -205,6 +197,8 @@ impl ActiveContexts {
     pub(crate) fn layer(
         &self,
         context: Option<InputContext>,
+        map: (Entity, TypeId),
+        claims: &mut ContextClaims,
         devices: &Devices,
         source: InputSource,
         virtual_input: Option<&VirtualInput>,
@@ -220,7 +214,16 @@ impl ActiveContexts {
         };
         self.visible()
             .find(|(_, layer)| {
-                layer.context == context && layer.is_held(devices, source, virtual_input)
+                layer.context == context
+                    && layer.guard.as_ref().is_none_or(|chord| {
+                        claims.sample_order(
+                            OrderKey::Layer(Some(map), layer.generation),
+                            chord,
+                            |button| {
+                                button.apply(devices.read(button.kind(), source, virtual_input))
+                            },
+                        )
+                    })
             })
             .map(|(index, layer)| ActiveLayer {
                 rank: index + 1,
@@ -274,6 +277,7 @@ pub(crate) enum InputStage {
     Begin,
     Expect,
     Claim,
+    Arbitrate,
     Resolve,
     Reset,
 }
@@ -283,6 +287,9 @@ pub(crate) enum InputStage {
 #[derive(Default, Resource)]
 pub(crate) struct ContextClaims {
     pub frame: usize,
+    candidates: Vec<Candidate>,
+    orders: HashMap<OrderKey, Vec<OrderState>>,
+    pub layers: HashMap<(Entity, TypeId), ActiveLayer>,
     claims: HashMap<usize, HashMap<BevyInputKind, usize>>,
     held: HashMap<usize, HashMap<BevyInputKind, HeldClaim>>,
     chords: HashMap<usize, Vec<MapChord>>,
@@ -290,16 +297,41 @@ pub(crate) struct ContextClaims {
     possible: HashMap<usize, Vec<KnownChord>>,
 }
 
-/// The longest held binding that uses an input, and the highest layer that overrides others
-/// with one of that length.
+struct Candidate {
+    player: usize,
+    layer: ActiveLayer,
+    map: Option<(Entity, TypeId)>,
+    priority: u8,
+    kinds: Vec<BevyInputKind>,
+    order: Option<(OrderKey, usize)>,
+    is_axis: bool,
+}
+
+#[derive(Clone, Copy, Hash, PartialEq, Eq)]
+enum OrderKey {
+    Binding((Entity, TypeId)),
+    Layer(Option<(Entity, TypeId)>, u64),
+}
+
+struct OrderState {
+    chord: ButtonChord,
+    frame: usize,
+    held: Vec<bool>,
+    prefix: usize,
+    simultaneous: bool,
+}
+
+/// The winning priority, length and overriding layer for an input.
 #[derive(Clone, Copy)]
 struct HeldClaim {
+    priority: u8,
     len: usize,
     rank: usize,
 }
 
 /// A chord that an active map binds.
 struct KnownChord {
+    priority: u8,
     map: (Entity, TypeId),
     rank: usize,
     /// Whether it turns off the chords of lower layers that are part of it.
@@ -328,6 +360,13 @@ pub(crate) enum Taken {
 impl ContextClaims {
     pub(crate) fn begin(mut claims: bevy::prelude::ResMut<Self>) {
         claims.frame = claims.frame.wrapping_add(1);
+        claims.candidates.clear();
+        claims.layers.clear();
+        let frame = claims.frame;
+        claims.orders.retain(|_, states| {
+            states.retain(|state| state.frame.wrapping_add(1) == frame);
+            !states.is_empty()
+        });
         for inputs in claims.claims.values_mut() {
             inputs.clear();
         }
@@ -352,41 +391,187 @@ impl ContextClaims {
         *owner = (*owner).max(rank);
     }
 
-    /// Notes an input of a held binding of `len` inputs. Only the bindings of overriding layers
-    /// take it, but a longer one on any layer beats theirs.
-    pub(crate) fn claim_held(
+    /// Revoking a prefix invalidates its suffix. A held suffix can only
+    /// advance the prefix on a fresh edge.
+    pub(crate) fn ordered_held(
+        &mut self,
+        map: (Entity, TypeId),
+        chord: &ButtonChord,
+        held: impl Fn(&ButtonBindingKind) -> bool,
+    ) -> bool {
+        self.sample_order(OrderKey::Binding(map), chord, held)
+    }
+
+    fn sample_order(
+        &mut self,
+        key: OrderKey,
+        chord: &ButtonChord,
+        held: impl Fn(&ButtonBindingKind) -> bool,
+    ) -> bool {
+        if !chord.is_ordered() || chord.len() < 2 {
+            return chord.bindings().iter().all(held);
+        }
+        let states = self.orders.entry(key).or_default();
+        let index = states
+            .iter()
+            .position(|state| state.chord == *chord)
+            .unwrap_or_else(|| {
+                states.push(OrderState {
+                    chord: chord.clone(),
+                    frame: self.frame.wrapping_sub(1),
+                    held: vec![false; chord.len()],
+                    prefix: 0,
+                    simultaneous: false,
+                });
+                states.len() - 1
+            });
+        let state = &mut states[index];
+        if state.frame != self.frame {
+            state.frame = self.frame;
+            let previous = state.prefix;
+            state.prefix = 0;
+            for (i, button) in chord.bindings().iter().enumerate() {
+                let down = held(button);
+                if i == state.prefix && down && (i < previous || !state.held[i]) {
+                    state.prefix += 1;
+                }
+                state.held[i] = down;
+            }
+            state.simultaneous = state.prefix > previous + 1;
+        }
+        state.prefix == chord.len()
+    }
+
+    pub(crate) fn order_valid(&self, map: (Entity, TypeId), chord: &ButtonChord) -> bool {
+        !chord.is_ordered()
+            || chord.len() < 2
+            || self
+                .orders
+                .get(&OrderKey::Binding(map))
+                .is_some_and(|states| {
+                    states
+                        .iter()
+                        .any(|state| state.chord == *chord && state.prefix == chord.len())
+                })
+    }
+
+    pub(crate) fn candidate(
         &mut self,
         player: usize,
         layer: ActiveLayer,
-        kind: BevyInputKind,
-        len: usize,
+        map: Option<(Entity, TypeId)>,
+        chord: Option<&ButtonChord>,
+        kinds: Vec<BevyInputKind>,
+        is_axis: bool,
     ) {
-        let rank = if layer.overrides { layer.rank } else { 0 };
-        let new = HeldClaim { len, rank };
-        self.held
-            .entry(player)
-            .or_default()
-            .entry(kind)
-            .and_modify(|old| {
-                if (len, rank) > (old.len, old.rank) {
-                    *old = new;
-                }
-            })
-            .or_insert(new);
+        let order = chord
+            .filter(|chord| chord.is_ordered() && chord.len() > 1)
+            .zip(map)
+            .and_then(|(chord, map)| {
+                let key = OrderKey::Binding(map);
+                self.orders
+                    .get(&key)?
+                    .iter()
+                    .position(|state| state.chord == *chord)
+                    .map(|index| (key, index))
+            });
+        self.candidates.push(Candidate {
+            player,
+            layer,
+            map,
+            kinds,
+            priority: chord.map_or(1, ButtonChord::priority),
+            order,
+            is_axis,
+        });
     }
 
-    pub(crate) fn claim_chord(
-        &mut self,
+    /// Resolve all maps together. A defeated chord cannot reserve its
+    /// remaining inputs against a third binding.
+    pub(crate) fn resolve(mut claims: bevy::prelude::ResMut<Self>) {
+        let mut candidates = std::mem::take(&mut claims.candidates);
+        // Check simultaneous edges against the whole frame before any
+        // winner is chosen, independent of map or plugin order.
+        for candidate in &candidates {
+            let Some((key, index)) = candidate.order else {
+                continue;
+            };
+            let state = &mut claims.orders.get_mut(&key).unwrap()[index];
+            if !state.simultaneous {
+                continue;
+            }
+            let last = &candidate.kinds[candidate.kinds.len() - 1];
+            if candidates.iter().any(|other| {
+                other.player == candidate.player
+                    && other.kinds.len() > 1
+                    && other.kinds != candidate.kinds
+                    && other.kinds.contains(last)
+            }) {
+                state.prefix = candidate.kinds.len() - 1;
+            }
+        }
+        candidates.sort_unstable_by_key(|candidate| std::cmp::Reverse(candidate.priority));
+        for candidate in candidates.drain(..) {
+            let Candidate {
+                player,
+                layer,
+                map,
+                priority,
+                kinds,
+                order,
+                is_axis,
+            } = candidate;
+            if let Some((key, index)) = order
+                && claims.orders[&key][index].prefix < kinds.len()
+            {
+                continue;
+            }
+            if kinds
+                .iter()
+                .any(|kind| claims.is_consumed(player, layer.rank, kind))
+                || claims.blocked(player, priority, kinds.iter())
+            {
+                continue;
+            }
+            let len = kinds.len();
+            let rank = if layer.overrides { layer.rank } else { 0 };
+            let claim = HeldClaim {
+                priority,
+                len,
+                rank,
+            };
+            let held = claims.held.entry(player).or_default();
+            for kind in &kinds {
+                let owner = held.entry(kind.clone()).or_insert(claim);
+                if (priority, len, rank) > (owner.priority, owner.len, owner.rank) {
+                    *owner = claim;
+                }
+            }
+            if len > 1 && !is_axis {
+                claims.chords.entry(player).or_default().push(MapChord {
+                    map,
+                    rank: layer.rank,
+                    kinds,
+                });
+            }
+        }
+        claims.candidates = candidates;
+    }
+
+    pub(crate) fn priority(&self, player: usize, kind: &BevyInputKind) -> u8 {
+        self.held
+            .get(&player)
+            .and_then(|owners| owners.get(kind))
+            .map_or(1, |claim| claim.priority)
+    }
+
+    pub(crate) fn blocked<'a>(
+        &self,
         player: usize,
-        map: Option<(Entity, TypeId)>,
-        rank: usize,
-        kinds: &[BevyInputKind],
-    ) {
-        self.chords.entry(player).or_default().push(MapChord {
-            map,
-            rank,
-            kinds: kinds.to_vec(),
-        });
+        priority: u8,
+        mut kinds: impl Iterator<Item = &'a BevyInputKind>,
+    ) -> bool {
+        kinds.any(|kind| self.priority(player, kind) > priority)
     }
 
     /// Notes a chord of an active map, held or not.
@@ -395,9 +580,11 @@ impl ContextClaims {
         player: usize,
         map: (Entity, TypeId),
         layer: ActiveLayer,
+        priority: u8,
         buttons: impl Iterator<Item = &'a ButtonBindingKind>,
     ) {
         self.possible.entry(player).or_default().push(KnownChord {
+            priority,
             map,
             rank: layer.rank,
             similar: layer.similar,
@@ -410,6 +597,7 @@ impl ContextClaims {
         &self,
         player: usize,
         rank: usize,
+        priority: u8,
         chord: impl Iterator<Item = &'a ButtonBindingKind> + Clone,
     ) -> bool {
         let len = chord.clone().count();
@@ -423,7 +611,8 @@ impl ContextClaims {
                 .into_iter()
                 .flatten()
                 .any(|over| {
-                    over.similar
+                    over.priority >= priority
+                        && over.similar
                         && over.rank > rank
                         && over.buttons.len() > len
                         && chord
@@ -455,7 +644,7 @@ impl ContextClaims {
             .filter(move |chord| {
                 chord.map != map
                     && self.can_form(player, chord)
-                    && !self.hides(player, chord.rank, chord.buttons.iter())
+                    && !self.hides(player, chord.rank, chord.priority, chord.buttons.iter())
             })
             .flat_map(|chord| chord.buttons.iter().map(ButtonBindingKind::kind))
     }

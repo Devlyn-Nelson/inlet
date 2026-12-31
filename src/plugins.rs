@@ -52,6 +52,7 @@ where
                         InputStage::Begin,
                         InputStage::Expect,
                         InputStage::Claim,
+                        InputStage::Arbitrate,
                         InputStage::Resolve,
                         InputStage::Reset,
                     )
@@ -61,12 +62,19 @@ where
                 )
                 .add_systems(
                     PreUpdate,
+                    ContextClaims::resolve.in_set(InputStage::Arbitrate),
+                )
+                .add_systems(
+                    PreUpdate,
                     (
                         ContextClaims::begin,
                         track_last_device.after(assign_gamepads),
                         (
                             (assign_gamepads, sample_touch),
-                            (capture_input, sample_context_text),
+                            (
+                                capture_input,
+                                sample_context_text.after(ContextClaims::begin),
+                            ),
                         )
                             .chain(),
                     )
@@ -146,12 +154,21 @@ fn expect_chords<K: InputKey + Send + Sync + 'static>(
 ) {
     for (entity, map, player, source, virtual_input, playback) in &maps {
         let source = source.copied().unwrap_or_default();
+        let own = (entity, TypeId::of::<K>());
+        let Some(layer) = contexts.layer(
+            map.context,
+            own,
+            &mut claims,
+            &devices,
+            source,
+            virtual_input,
+        ) else {
+            continue;
+        };
+        claims.layers.insert(own, layer);
         if past_devices(map, playback) {
             continue;
         }
-        let Some(layer) = contexts.layer(map.context, &devices, source, virtual_input) else {
-            continue;
-        };
         if layer.consumes {
             for kind in map
                 .bindings
@@ -161,14 +178,19 @@ fn expect_chords<K: InputKey + Send + Sync + 'static>(
                 claims.claim(**player, layer.rank, kind);
             }
         }
-        let own = (entity, TypeId::of::<K>());
         for binding in map.bindings.values() {
             if let crate::InputBinding::Action(action) = binding {
                 for binding in action.bindings() {
                     if let ButtonBinding::Chord(chord) = binding
                         && chord.len() > 1
                     {
-                        claims.expect_chord(**player, own, layer, chord.bindings().iter());
+                        claims.expect_chord(
+                            **player,
+                            own,
+                            layer,
+                            chord.priority(),
+                            chord.bindings().iter(),
+                        );
                     }
                 }
                 continue;
@@ -179,7 +201,7 @@ fn expect_chords<K: InputKey + Send + Sync + 'static>(
                 {
                     for end in [plus, minus].into_iter().flatten() {
                         let buttons = guard.bindings().iter().chain([end]);
-                        claims.expect_chord(**player, own, layer, buttons);
+                        claims.expect_chord(**player, own, layer, guard.priority(), buttons);
                     }
                 }
             }
@@ -197,7 +219,6 @@ fn past_devices<K: Send + Sync + 'static>(
 }
 
 fn claim_context<K: InputKey + Send + Sync + 'static>(
-    contexts: Res<ActiveContexts>,
     mut claims: ResMut<ContextClaims>,
     devices: Devices,
     maps: ContextMaps<K>,
@@ -207,70 +228,117 @@ fn claim_context<K: InputKey + Send + Sync + 'static>(
         if past_devices(map, playback) {
             continue;
         }
-        let Some(layer) = contexts.layer(map.context, &devices, source, virtual_input) else {
+        let own = (entity, TypeId::of::<K>());
+        let Some(&layer) = claims.layers.get(&own) else {
             continue;
         };
         let held = |button: &ButtonBindingKind| {
             button.apply(devices.read(button.kind(), source, virtual_input))
         };
-        let own = (entity, TypeId::of::<K>());
-        for binding in map.bindings.values() {
+        for (index, binding) in map.bindings.values().enumerate() {
+            if map.rebound.contains(&index) {
+                continue;
+            }
             let crate::InputBinding::Action(action) = binding else {
                 for axis in binding.axes() {
-                    let guard = axis.guard.as_ref().map_or(&[][..], |g| g.bindings());
-                    if !guard.iter().all(held) {
+                    let guard = axis.guard.as_ref();
+                    if guard.is_some_and(|g| !claims.ordered_held(own, g, held)) {
                         continue;
                     }
-                    let guard = || guard.iter().map(ButtonBindingKind::kind);
-                    let len = guard().count() + 1;
-                    let ends = match axis.kind() {
+                    let kinds = || guard.into_iter().flat_map(|g| g.kinds().iter().cloned());
+                    match axis.kind() {
                         AxisBindingKind::Single(kind) => {
-                            if layer.overrides {
-                                for kind in guard().chain([kind.clone()]) {
-                                    claims.claim_held(**player, layer, kind, len);
+                            if layer.overrides || guard.is_some_and(|g| g.priority() > 1) {
+                                claims.candidate(
+                                    **player,
+                                    layer,
+                                    None,
+                                    guard,
+                                    kinds().chain([kind.clone()]).collect(),
+                                    true,
+                                );
+                            }
+                        }
+                        AxisBindingKind::Buttons { plus, minus } => {
+                            for end in [plus, minus].into_iter().flatten().filter(|end| held(end)) {
+                                let buttons =
+                                    guard.into_iter().flat_map(|g| g.bindings()).chain([end]);
+                                if !claims.hides(
+                                    **player,
+                                    layer.rank,
+                                    guard.map_or(1, |g| g.priority()),
+                                    buttons,
+                                ) && (guard.is_some() || layer.overrides)
+                                {
+                                    claims.candidate(
+                                        **player,
+                                        layer,
+                                        None,
+                                        guard,
+                                        kinds().chain([end.kind()]).collect(),
+                                        false,
+                                    );
                                 }
                             }
-                            continue;
-                        }
-                        AxisBindingKind::Buttons { plus, minus } => [plus, minus],
-                    };
-                    for end in ends.into_iter().flatten().filter(|end| held(end)) {
-                        let buttons = axis.guard.iter().flat_map(|g| g.bindings()).chain([end]);
-                        if claims.hides(**player, layer.rank, buttons) {
-                            continue;
-                        }
-                        let kinds: Vec<_> = guard().chain([end.kind()]).collect();
-                        if layer.overrides || len > 1 {
-                            for kind in &kinds {
-                                claims.claim_held(**player, layer, kind.clone(), len);
-                            }
-                        }
-                        if len > 1 {
-                            claims.claim_chord(**player, None, layer.rank, &kinds);
                         }
                     }
                 }
                 continue;
             };
-            for binding in action.bindings() {
-                match binding {
-                    ButtonBinding::Chord(chord) if chord.len() > 1 => {
-                        if !chord.bindings().iter().all(held)
-                            || claims.hides(**player, layer.rank, chord.bindings().iter())
-                        {
-                            continue;
-                        }
-                        for kind in chord.kinds() {
-                            claims.claim_held(**player, layer, kind.clone(), chord.len());
-                        }
-                        claims.claim_chord(**player, Some(own), layer.rank, chord.kinds());
-                    }
-                    _ if layer.overrides => {
+            if let Some(chord) = &action.mode_switch
+                && claims.ordered_held(own, chord, held)
+                && chord.priority() > 1
+            {
+                claims.candidate(
+                    **player,
+                    layer,
+                    Some(own),
+                    Some(chord),
+                    chord.input_kinds(),
+                    false,
+                );
+            }
+            for chord in action
+                .bindings()
+                .iter()
+                .filter_map(|binding| match binding {
+                    ButtonBinding::Chord(chord) => Some(chord),
+                    _ => None,
+                })
+            {
+                if claims.ordered_held(own, chord, held)
+                    && !claims.hides(
+                        **player,
+                        layer.rank,
+                        chord.priority(),
+                        chord.bindings().iter(),
+                    )
+                    && (chord.len() > 1 || layer.overrides || chord.priority() > 1)
+                {
+                    claims.candidate(
+                        **player,
+                        layer,
+                        Some(own),
+                        Some(chord),
+                        chord.input_kinds(),
+                        false,
+                    );
+                }
+            }
+            if layer.overrides {
+                for binding in action.bindings() {
+                    if !matches!(binding, ButtonBinding::Chord(_)) {
                         for button in binding.buttons().iter().filter(|button| held(button)) {
-                            claims.claim_held(**player, layer, button.kind(), 1);
+                            claims.candidate(
+                                **player,
+                                layer,
+                                Some(own),
+                                None,
+                                vec![button.kind()],
+                                false,
+                            );
                         }
                     }
-                    _ => {}
                 }
             }
         }

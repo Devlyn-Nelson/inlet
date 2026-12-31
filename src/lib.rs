@@ -169,17 +169,49 @@
 //!
 //! ## Chords and combos
 //!
-//! A [`ButtonChord`](button::ButtonChord) requires simultaneous inputs,
-//! such as Shift + E for a special interaction. A
-//! [`ButtonCombo`](button::ButtonCombo) matches an ordered sequence of
-//! device press edges, such as an arrow-key cheat code. A repeated step
-//! requires a fresh press.
+//! A [`ButtonChord`](button::ButtonChord) stays active while all its buttons
+//! are held. `ButtonChord::new` accepts any press order, such as Shift + E
+//! for a special interaction. Use `ButtonChord::ordered` when the player
+//! must hold a modifier before pressing the next button.
+//!
+//! For example, a shared targeting context can capture LB → LT for a
+//! precision shot while leaving other gameplay bindings available.
+//!
+//! ```rust
+//! use bevy::prelude::GamepadButton;
+//! use inlet::{ActiveContexts, InputBindings, InputContext, button::ButtonChord};
+//!
+//! let targeting = InputContext("targeting");
+//! let shot = ButtonChord::ordered(vec![
+//!     GamepadButton::LeftTrigger.into(),  // LB
+//!     GamepadButton::LeftTrigger2.into(), // LT
+//! ]).with_priority(3);
+//! let map = InputBindings::new().with_context(targeting)
+//!     .with_action_binding("precision_shot", shot.into());
+//! let mut contexts = ActiveContexts::default();
+//! contexts.push(targeting, false);
+//! ```
+//!
+//! Pressing LT first requires releasing and pressing LT again while holding
+//! LB. Releasing LB also invalidates the held LT. Presses in the same update
+//! count together unless another held chord uses LT. In that case, press LT
+//! again while holding LB. Use `with_ordered(false)` to allow either order.
+//!
+//! Priority defaults to 1. A held chord consumes its inputs from lower
+//! priorities across the player's active maps, even with clashes disabled.
+//! A priority 3 chord beats a longer priority 2 chord. Equal priorities
+//! follow the usual clash and context rules. Single buttons have priority 1.
+//! The demo offers levels 1–5 and the API accepts any positive `u8`.
+//!
+//! A [`ButtonCombo`](button::ButtonCombo) matches an ordered sequence of
+//! press edges, such as an arrow-key cheat code. A repeated step requires
+//! a fresh press.
 //!
 //! Use [`ClashSettings`] to choose how overlapping bindings compete.
 //!
 //! | Strategy | Effect |
 //! | --- | --- |
-//! | `Unbuffered` (default) | Resolves immediately and gives a longer active chord priority. |
+//! | `Unbuffered` (default) | Resolves immediately and favors the longer active chord at equal priority. |
 //! | `BufferClashing(delay)` | Waits on shared inputs or chord members to give a chord time to form. |
 //! | `BufferAll(delay)` | Buffers all inputs. |
 //! | `Disabled` | Lets overlapping button bindings activate together. |
@@ -308,7 +340,7 @@
 //! | --- | --- |
 //! | `Shared` (default) | See the same inputs. Overlapping bindings of both layers act. |
 //! | `OverwriteExact` | Lose a button while a binding of this layer uses it. |
-//! | `OverwriteSimilar` | The same, and their chords are off that are part of a longer chord of this layer. |
+//! | `OverwriteSimilar` | Also disables lower chords contained in a longer chord of this layer while it is active. |
 //! | `Consume` | Lose every input that this layer binds. Use it for menus. |
 //!
 //! With LB + X + Up on an `OverwriteSimilar` layer, LB + X below never acts on
@@ -317,7 +349,8 @@
 //! while falling into water swims up without pressing it again. Leave it off
 //! when a menu closes.
 //!
-//! A chord wins over shorter bindings on its buttons in every map of the
+//! With equal priorities and the default clash strategy, a chord wins over
+//! shorter bindings on its buttons in every map of the
 //! player, also between action types and layers. LB + X for a flashlight
 //! doesn't also fire the weapon that is on X, and what is still held of the
 //! chord does nothing until it is released. A `Consume` layer, like
@@ -579,7 +612,24 @@
 //! Set `chords` to let the player bind buttons that are held together. The
 //! request then ends when one of them is released, and returns
 //! `CapturedBinding::Chord` for more than one button. A turn of the wheel
-//! ends it at once, for bindings such as Ctrl + wheel.
+//! ends it at once, for bindings such as Ctrl + wheel. Captured chords start
+//! unordered at priority 1. Configure the result before registering it.
+//!
+//! ```rust
+//! use inlet::{CaptureOptions, CaptureResult, CapturedBinding, InputBindings, InputCapture};
+//!
+//! fn start(capture: &mut InputCapture) {
+//!     capture.begin_with(CaptureOptions { chords: true, ..Default::default() });
+//! }
+//!
+//! fn finish(capture: &mut InputCapture, map: &mut InputBindings<&'static str>) {
+//!     if let Some(CaptureResult::Captured {
+//!         binding: CapturedBinding::Chord(chord), ..
+//!     }) = capture.take_result() {
+//!         map.register_action_binding("focus", chord.with_priority(2).into());
+//!     }
+//! }
+//! ```
 //!
 //! For a simple prompt that accepts anything, `begin` and `begin_for`
 //! start unfiltered requests, and `take` returns the physical input kind.
@@ -754,6 +804,8 @@
 //! Run `cargo demo visualizer` to compare chords
 //! and combos with A, S, D, and F. F1 through F4 change the clash strategy,
 //! chord regression, combo interruption, and combo progression settings.
+//! Press 1–5 to set the priority of A + S and F5 to toggle ordered A → S.
+//! Hold A, S, and D to compare it with the longer chord.
 //!
 //! Run `cargo demo zombies` for a third-person arena.
 //! Move with WASD or the left stick and aim with the mouse or right stick.

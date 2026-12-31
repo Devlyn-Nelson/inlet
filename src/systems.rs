@@ -9,10 +9,10 @@ use bevy::{
 };
 
 use crate::{
-    ActiveContexts, BevyInputKind, ClashSettings, ComboInterruptSettings, ComboProgressionSettings,
-    ComboSettings, DefaultClashSettings, DefaultComboSettings, InletEvent, InputBindings,
-    InputFrame, InputPlayback, InputRecorder, InputSource, MockMode, PlayerIndex,
-    SuppressInletEvents, TriggerValue, VirtualInput,
+    BevyInputKind, ClashSettings, ComboInterruptSettings, ComboProgressionSettings, ComboSettings,
+    DefaultClashSettings, DefaultComboSettings, InletEvent, InputBindings, InputFrame,
+    InputPlayback, InputRecorder, InputSource, MockMode, PlayerIndex, SuppressInletEvents,
+    TriggerValue, VirtualInput,
     action_combo::ActionSample,
     axis::{AxisAggregation, AxisBinding, AxisBindingKind},
     button::{ButtonBinding, ButtonCombo},
@@ -85,7 +85,6 @@ type ManagedMaps<'w, 's, K> = Query<
 #[derive(SystemParam)]
 pub(crate) struct GatherInputs<'w, 's, K: Send + Sync + 'static> {
     time: Option<Res<'w, Time<Real>>>,
-    contexts: Res<'w, ActiveContexts>,
     claims: Res<'w, ContextClaims>,
     maps: ManagedMaps<'w, 's, K>,
     devices: Devices<'w, 's>,
@@ -126,11 +125,8 @@ pub(crate) fn system_gather_button_inputs<K: InputKey + Send + Sync + 'static>(
     ) in &mut inputs.maps
     {
         let source = source.copied().unwrap_or_default();
-        let Some(layer) =
-            inputs
-                .contexts
-                .layer(map.context, &inputs.devices, source, virtual_input)
-        else {
+        let own = (entity, TypeId::of::<K>());
+        let Some(&layer) = inputs.claims.layers.get(&own) else {
             continue;
         };
         let mut release_replay = false;
@@ -174,12 +170,16 @@ pub(crate) fn system_gather_button_inputs<K: InputKey + Send + Sync + 'static>(
                 Some(index) => inputs.claims.taken(**index, layer.rank, &kind),
                 None => Taken::No,
             };
-            (inputs.devices.read(kind, source, virtual_input), taken)
+            let priority = player.map_or(1, |index| inputs.claims.priority(**index, &kind));
+            (
+                inputs.devices.read(kind, source, virtual_input),
+                taken,
+                priority,
+            )
         });
         if let Some(index) = player
             && !clash.clash_strategy().is_disabled()
         {
-            let own = (entity, TypeId::of::<K>());
             if matches!(
                 clash.clash_strategy(),
                 crate::ClashStrategy::BufferClashing(_)
@@ -207,6 +207,7 @@ pub(crate) fn system_gather_button_inputs<K: InputKey + Send + Sync + 'static>(
                 claims: &inputs.claims,
                 player: player.map(|index| **index),
                 rank: layer.rank,
+                map: own,
             };
             gather_samples(
                 &mut map,
@@ -391,25 +392,41 @@ impl PendingBinding {
 #[derive(Clone, Copy)]
 struct Above<'a> {
     claims: &'a ContextClaims,
+    map: (Entity, TypeId),
     player: Option<usize>,
     rank: usize,
 }
 
 impl Above<'_> {
+    fn blocked<'a>(&self, priority: u8, kinds: impl Iterator<Item = &'a BevyInputKind>) -> bool {
+        self.player
+            .is_some_and(|player| self.claims.blocked(player, priority, kinds))
+    }
+
+    fn allows_chord(&self, chord: &crate::button::ButtonChord) -> bool {
+        self.claims.order_valid(self.map, chord)
+            && !self.blocked(chord.priority(), chord.kinds().iter())
+    }
+
     /// Whether one of them turns off this chord.
     fn hides<'b>(
         &self,
+        priority: u8,
         chord: impl Iterator<Item = &'b crate::button::ButtonBindingKind> + Clone,
     ) -> bool {
         self.player
-            .is_some_and(|player| self.claims.hides(player, self.rank, chord))
+            .is_some_and(|player| self.claims.hides(player, self.rank, priority, chord))
     }
 
     /// Whether they turn off an end of this axis.
     fn hides_end(&self, axis: &AxisBinding, end: &crate::button::ButtonBindingKind) -> bool {
-        axis.guard
+        self.blocked(
+            axis.guard.as_ref().map_or(1, |guard| guard.priority()),
+            [&end.kind()].into_iter(),
+        ) || axis
+            .guard
             .as_ref()
-            .is_some_and(|guard| self.hides(guard.bindings().iter().chain([end])))
+            .is_some_and(|guard| self.hides(guard.priority(), guard.bindings().iter().chain([end])))
     }
 
     /// Whether they turn off all ends of this axis.
@@ -419,7 +436,10 @@ impl Above<'_> {
                 .into_iter()
                 .flatten()
                 .all(|end| self.hides_end(axis, end)),
-            AxisBindingKind::Single(_) => false,
+            AxisBindingKind::Single(kind) => self.blocked(
+                axis.guard.as_ref().map_or(1, |guard| guard.priority()),
+                [kind].into_iter(),
+            ),
         }
     }
 }
@@ -456,23 +476,29 @@ fn gather_samples<K: InputKey + Send + Sync + 'static>(
             crate::InputBinding::Action(binding) => {
                 pending.button_repoll.clear();
                 pending.pressed = binding.mocked
-                    || binding
-                        .mode_switch
-                        .as_ref()
-                        .is_some_and(|chord| gather.handler.chord_held(chord));
+                    || binding.mode_switch.as_ref().is_some_and(|chord| {
+                        above.allows_chord(chord) && gather.handler.chord_held(chord)
+                    });
                 for (index, button) in binding.bindings.iter_mut().enumerate() {
                     let inputs = match button {
                         ButtonBinding::Chord(chord)
-                            if gather.handler.chord_held(chord)
-                                && !above.hides(chord.bindings().iter()) =>
+                            if above.allows_chord(chord)
+                                && gather.handler.chord_held(chord)
+                                && !above.hides(chord.priority(), chord.bindings().iter()) =>
                         {
                             chord.kinds()
                         }
-                        ButtonBinding::Single(button) if gather.handler.button_pressed(button) => {
+                        ButtonBinding::Single(button)
+                            if !above.blocked(1, [&button.kind()].into_iter())
+                                && gather.handler.button_pressed(button) =>
+                        {
                             &[button.kind()]
                         }
                         ButtonBinding::Combo(binding) if !binding.bindings().is_empty() => {
                             let expected = binding.expected_binding_mut(combo.tolerance(), now);
+                            if above.blocked(1, [&expected.kind()].into_iter()) {
+                                continue;
+                            }
                             if gather.handler.button_pressed(expected)
                                 && !routes.guards.contains_key(&expected.kind())
                             {
@@ -554,13 +580,15 @@ impl AxisRoutes {
                 .flatten()
                 .filter_map(|binding| match binding {
                     ButtonBinding::Chord(chord)
-                        if chord.len() > guard.len() + 1
+                        if chord.priority() == guard.priority()
+                            && chord.len() > guard.len() + 1
                             && chord
                                 .kinds()
                                 .iter()
                                 .any(|kind| guard.kinds().contains(kind))
+                            && above.allows_chord(chord)
                             && handler.chord_held(chord)
-                            && !above.hides(chord.bindings().iter()) =>
+                            && !above.hides(chord.priority(), chord.bindings().iter()) =>
                     {
                         Some(chord.len())
                     }
@@ -582,7 +610,11 @@ impl AxisRoutes {
                 let Some(guard) = binding
                     .guard
                     .as_ref()
-                    .filter(|guard| handler.chord_held(guard) && button_clash_priority(guard) == 0)
+                    .filter(|guard| {
+                        above.allows_chord(guard)
+                            && handler.chord_held(guard)
+                            && button_clash_priority(guard) == 0
+                    })
                     .filter(|_| !above.hides_axis(binding))
                 else {
                     continue;
@@ -613,6 +645,8 @@ impl AxisRoutes {
                 axes().any(|axis| axis.axis_kinds().any(|kind| handler.raw(kind).is_pressed()));
             for binding in axes() {
                 if let Some(guard) = binding.guard.as_ref()
+                    && above.allows_chord(guard)
+                    && !above.hides_axis(binding)
                     && routes.allows(binding, handler)
                 {
                     if binding.wait_until_centered
@@ -672,7 +706,13 @@ impl<K: Send + Sync + 'static> AxisGather<'_, K> {
         samples.max_abs = (0.0, usize::MAX);
         samples.push(mock.unwrap_or_default(), 0);
         for (index, binding) in bindings.iter().enumerate() {
-            if !self.routes.allows(binding, self.handler) {
+            if self.above.hides_axis(binding)
+                || binding
+                    .guard
+                    .as_ref()
+                    .is_some_and(|guard| !self.above.allows_chord(guard))
+                || !self.routes.allows(binding, self.handler)
+            {
                 continue;
             }
             // A guarded axis is read past the clashes, so a longer chord has to be looked for.

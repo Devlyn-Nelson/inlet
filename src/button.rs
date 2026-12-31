@@ -206,15 +206,27 @@ impl From<BevyAxisButton> for ButtonBindingKind {
     }
 }
 
-/// A set of buttons that must all be pressed at once to be considered active.
-#[cfg_attr(
-    feature = "serde",
-    derive(serde::Serialize, serde::Deserialize),
-    serde(from = "Vec<ButtonBindingKind>", into = "Vec<ButtonBindingKind>")
-)]
+/// Buttons held together, optionally pressed in a specified order.
+///
+/// Higher priorities consume shared inputs from lower priorities across a player's
+/// active maps. Equal priorities use the usual clash and context rules.
+///
+/// ```
+/// use bevy::prelude::GamepadButton;
+/// use inlet::button::ButtonChord;
+///
+/// let aim = ButtonChord::ordered(vec![
+///     GamepadButton::LeftTrigger.into(),
+///     GamepadButton::LeftTrigger2.into(),
+/// ]).with_priority(3);
+/// ```
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(from = "SavedChord", into = "SavedChord"))]
 #[derive(Debug, Clone, PartialEq, Reflect)]
 #[reflect(opaque)]
 pub struct ButtonChord {
+    priority: u8,
+    ordered: bool,
     actions: Vec<ButtonBindingKind>,
     kinds: Vec<BevyInputKind>,
 }
@@ -233,15 +245,87 @@ impl ButtonChord {
     pub fn input_kinds(&self) -> Vec<BevyInputKind> {
         self.kinds.clone()
     }
+    /// Creates an unordered chord at priority 1.
     pub fn new(bindings: Vec<ButtonBindingKind>) -> Self {
         let kinds = bindings.iter().map(ButtonBindingKind::kind).collect();
         Self {
+            priority: 1,
+            ordered: false,
             actions: bindings,
             kinds,
         }
     }
+    /// Requires each button to be pressed while its predecessors are held.
+    /// A button pressed too early must be released and pressed again.
+    pub fn ordered(bindings: Vec<ButtonBindingKind>) -> Self {
+        Self::new(bindings).with_ordered(true)
+    }
+
+    /// Sets whether the binding order matters.
+    pub fn with_ordered(mut self, ordered: bool) -> Self {
+        self.ordered = ordered;
+        self
+    }
+
+    pub fn is_ordered(&self) -> bool {
+        self.ordered
+    }
+
+    /// Sets the priority, clamping zero to the default of 1.
+    pub fn with_priority(mut self, priority: u8) -> Self {
+        self.priority = priority.max(1);
+        self
+    }
+
+    pub fn priority(&self) -> u8 {
+        self.priority
+    }
+
     pub(crate) fn kinds(&self) -> &[BevyInputKind] {
         &self.kinds
+    }
+}
+
+#[cfg(feature = "serde")]
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(untagged)]
+enum SavedChord {
+    Buttons(Vec<ButtonBindingKind>),
+    Configured {
+        buttons: Vec<ButtonBindingKind>,
+        priority: u8,
+        ordered: bool,
+    },
+}
+
+#[cfg(feature = "serde")]
+impl From<SavedChord> for ButtonChord {
+    fn from(saved: SavedChord) -> Self {
+        match saved {
+            SavedChord::Buttons(buttons) => Self::new(buttons),
+            SavedChord::Configured {
+                buttons,
+                priority,
+                ordered,
+            } => Self::new(buttons)
+                .with_priority(priority)
+                .with_ordered(ordered),
+        }
+    }
+}
+
+#[cfg(feature = "serde")]
+impl From<ButtonChord> for SavedChord {
+    fn from(chord: ButtonChord) -> Self {
+        if chord.priority == 1 && !chord.ordered {
+            Self::Buttons(chord.actions)
+        } else {
+            Self::Configured {
+                buttons: chord.actions,
+                priority: chord.priority,
+                ordered: chord.ordered,
+            }
+        }
     }
 }
 
@@ -750,7 +834,8 @@ impl ActionBinding {
             next_repeat: None,
         }
     }
-    /// An action reflecting a control-mode chord without participating in clashes.
+    /// An action reflecting a control-mode chord. At the default priority it
+    /// observes the chord without claiming inputs for ordinary clashes.
     pub fn mode_switch(chord: ButtonChord, event: ButtonEventBinding) -> Self {
         let mut binding = Self::new(Vec::new(), event);
         binding.mode_switch = Some(chord);

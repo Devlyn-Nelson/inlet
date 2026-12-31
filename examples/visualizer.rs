@@ -3,8 +3,8 @@ use std::time::Duration;
 use bevy::{color::palettes::basic, prelude::*};
 use inlet::{
     ClashSettings, ClashStrategy, ComboInterruptSettings, ComboProgressionSettings, ComboSettings,
-    InputBindings, InputManagementPlugin,
-    button::{ActionBinding, ButtonChord, ButtonCombo},
+    InputBinding, InputBindings, InputManagementPlugin,
+    button::{ActionBinding, ButtonBinding, ButtonChord, ButtonCombo},
 };
 
 const BUFFER_TIME: Duration = Duration::from_millis(500);
@@ -16,7 +16,7 @@ fn main() {
         .add_plugins(DefaultPlugins)
         .add_plugins(InputManagementPlugin::<InputTypes>::default())
         .add_systems(Startup, setup)
-        .add_systems(Update, (update, update_text))
+        .add_systems(Update, (update, update_text, edit_chord.after(update)))
         .run();
 }
 
@@ -162,6 +162,8 @@ fn setup(
     commands
         .spawn((Node::default(), Text::new("Settings:")))
         .with_children(|p| {
+            p.spawn((TextSpan::new("\nA + S   1–5 priority   F5 order   "),))
+                .with_child((TextSpan::new("1 unordered"), ChordOptionsText));
             p.spawn((TextSpan::new("\nF1 Clash Setting: "),))
                 .with_child((
                     TextSpan::new(format!("{:?}", ClashSettings::default())),
@@ -557,4 +559,42 @@ fn update_text(
     ***chord_regression_text = format!("{}", player.0.chord_regression());
     ***interupt_text = format!("{:?}", player.1.interrupt_settings());
     ***progression_text = format!("{:?}", player.1.progression_settings());
+}
+
+#[derive(Component)]
+struct ChordOptionsText;
+
+fn edit_chord(
+    keys: Res<ButtonInput<KeyCode>>,
+    mut map: Single<&mut InputBindings<InputTypes>>,
+    mut label: Single<&mut TextSpan, With<ChordOptionsText>>,
+) {
+    let level = [
+        KeyCode::Digit1,
+        KeyCode::Digit2,
+        KeyCode::Digit3,
+        KeyCode::Digit4,
+        KeyCode::Digit5,
+    ]
+    .iter()
+    .position(|key| keys.just_pressed(*key));
+    let toggle = keys.just_pressed(KeyCode::F5);
+    if level.is_none() && !toggle {
+        return;
+    }
+    let Some(InputBinding::Action(action)) = map.get_binding_mut(&InputTypes::ChordOneTwo) else {
+        return;
+    };
+    let ButtonBinding::Chord(chord) = &mut action.bindings_mut()[0] else {
+        return;
+    };
+    let priority = level.map_or(chord.priority(), |i| i as u8 + 1);
+    let ordered = chord.is_ordered() ^ toggle;
+    *chord = chord.clone().with_priority(priority).with_ordered(ordered);
+    let order = if ordered {
+        "ordered A → S"
+    } else {
+        "unordered"
+    };
+    ***label = format!("{priority} {order}");
 }

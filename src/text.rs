@@ -73,6 +73,7 @@ struct TextLayer {
 pub(crate) fn sample_context_text(
     contexts: Res<ActiveContexts>,
     mut frame: ResMut<TextFrame>,
+    mut claims: ResMut<crate::context::ContextClaims>,
     devices: Devices,
     mut keyboard: Option<MessageReader<KeyboardInput>>,
     mut focus_lost: Option<MessageReader<KeyboardFocusLost>>,
@@ -97,7 +98,7 @@ pub(crate) fn sample_context_text(
 
     // Retain only active layers with their original activation. A new one
     // starts with the keys held before this update's events were processed.
-    for (context, generation) in contexts.text_contexts(&devices) {
+    for (context, generation) in contexts.text_contexts(&devices, &mut claims) {
         let layer = frame.layers.entry(context).or_insert_with(|| TextLayer {
             generation,
             sampled_frame: frame.number,
