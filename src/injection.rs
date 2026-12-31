@@ -14,18 +14,25 @@ use crate::{
 /// Whether an action map also reads its physical and virtual devices.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum MockMode {
+    /// Combines injected and device buttons. Injected axis values replace device values.
     #[default]
     Merge,
+    /// Use semantic injections in place of device input.
     Exclusive,
 }
 
 /// Ways to inject a semantic action into a map.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Injection {
+    /// Supply this action value until it is replaced or released.
     Set(TriggerValue),
+    /// Remove an injection and let the map use its configured inputs again.
     Release,
+    /// Supply one pressed sample for a button action.
     Tap,
+    /// Supply pressed button samples for a duration on the input clock.
     Hold(Duration),
+    /// Supply this many pressed button samples on input updates.
     HoldFrames(u32),
 }
 
@@ -145,7 +152,10 @@ impl<K: InputKey + Send + Sync + 'static> InputBindings<K> {
         self
     }
 
-    /// Returns action types and states in binding registration order.
+    /// Returns action keys, resolved values, and states in binding registration order.
+    ///
+    /// A pressed action has a held duration. Use this in tests, debug overlays,
+    /// or to expose input observations to an agent.
     pub fn snapshot(&self) -> Vec<(K, ActionSnapshot)> {
         self.iter()
             .map(|(action, binding)| {

@@ -5,8 +5,7 @@ use std::{
 
 use bevy::ecs::{component::Component, resource::Resource};
 
-/// A Resource that defines default [`ClashSettings`] [`InputHandlers`](crate::manager::InputHandler) that
-/// don't define their own.
+/// App-wide [`ClashSettings`] for entities without a clash-settings component.
 #[derive(Resource, Clone, Copy, Debug)]
 pub struct DefaultClashSettings(pub ClashSettings);
 
@@ -140,8 +139,7 @@ impl ClashStrategy {
     }
 }
 
-/// A Resource that defines default [`ComboSettings`] [`InputHandlers`](crate::manager::InputHandler) that
-/// don't define their own.
+/// App-wide [`ComboSettings`] for entities without a combo-settings component.
 #[derive(Resource, Clone, Copy, Debug)]
 pub struct DefaultComboSettings(pub ComboSettings);
 
@@ -159,7 +157,10 @@ impl DerefMut for DefaultComboSettings {
     }
 }
 
-/// Settings pertaining to [`ButtonCombos`](crate::button::ButtonCombo).
+/// Settings for [`crate::button::ButtonCombo`] and [`crate::ActionCombo`] sequences.
+///
+/// Insert this component on an entity to override [`DefaultComboSettings`].
+/// [`crate::ActionCombo::with_settings`] can override it for a single action combo.
 ///
 /// ## Interrupt
 ///
@@ -237,10 +238,10 @@ impl Default for ComboSettings {
 pub enum ComboInterruptSettings {
     /// Combos don't get cancelled by incorrect inputs.
     NoBreak,
-    /// Combos will cancel if a button that isn't the expected button is pressed.
+    /// A new button press outside the sequence interrupts the combo.
     #[default]
     ButtonsBreak,
-    /// Any incorrect input (buttons or axis) will cancel a combo.
+    /// New button or axis activity outside the sequence interrupts the combo.
     AnythingBreaks,
 }
 

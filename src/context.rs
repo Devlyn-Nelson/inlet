@@ -12,8 +12,9 @@ pub struct InputContext(pub &'static str);
 
 /// Active layers, ordered from lowest to highest priority.
 ///
-/// Move a context to the top with [`Self::push`]. Maps with no context are
-/// always enabled and rank below every named context.
+/// Move a context to the top with [`Self::push`]. Unnamed maps need no
+/// activation and rank below named contexts. Consumption applies only to
+/// lower layers that share a [`crate::PlayerIndex`].
 #[derive(Default, Resource)]
 pub struct ActiveContexts {
     layers: Vec<(InputContext, bool, Option<ButtonChord>)>,
@@ -27,21 +28,27 @@ impl ActiveContexts {
         self.layers.push((context, consume, None));
     }
 
+    /// Deactivates a named layer and returns whether it was registered.
     pub fn remove(&mut self, context: InputContext) -> bool {
         let len = self.layers.len();
         self.layers.retain(|(id, _, _)| *id != context);
         self.layers.len() != len
     }
 
+    /// Removes and returns the highest-priority layer, if present.
     pub fn pop(&mut self) -> Option<InputContext> {
         self.layers.pop().map(|(id, _, _)| id)
     }
 
+    /// Returns whether a layer is registered, including layers with an idle hold guard.
     pub fn contains(&self, context: InputContext) -> bool {
         self.layers.iter().any(|(id, _, _)| *id == context)
     }
 
-    /// A context that is active only while the selected device holds a chord.
+    /// Registers a layer that is active only while the map's sources supply the chord.
+    ///
+    /// With consumption enabled, this lets a temporary vehicle or drone map take
+    /// over the axes it binds while the rest of the player's controls stay available.
     pub fn push_while_held(&mut self, context: InputContext, consume: bool, chord: ButtonChord) {
         self.remove(context);
         self.layers.push((context, consume, Some(chord)));

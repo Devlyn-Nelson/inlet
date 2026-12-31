@@ -28,6 +28,10 @@ struct FixedAction {
 /// Opts an entity's map into fixed-tick sampling. Transitions queue until a
 /// fixed tick consumes them. Multiple edges for one action are consumed in
 /// order, one per fixed tick.
+///
+/// Add this beside [`InputBindings<K>`] on the same entity. Read it in
+/// `FixedUpdate` for gameplay such as physics jumps, or after
+/// [`FixedInletSystems`] in `FixedPreUpdate`.
 #[derive(Component)]
 pub struct FixedInput<K> {
     actions: IndexMap<K, FixedAction>,
@@ -42,6 +46,7 @@ impl<K> Default for FixedInput<K> {
 }
 
 impl<K: InputKey> FixedInput<K> {
+    /// Returns the resolved state presented to the current tick, if sampled.
     pub fn get(&self, action: &K) -> Option<ActionSnapshot> {
         self.actions.get(action).map(|input| input.current)
     }
@@ -70,7 +75,10 @@ impl<K: InputKey> FixedInput<K> {
     }
 }
 
-/// A serializable, semantic input sample for one player and fixed tick.
+/// A semantic input sample for one player and fixed tick.
+///
+/// Enable `serde` to transmit or store samples. The application owns transport,
+/// player-to-map routing, and tick ordering.
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Clone, Debug)]
 pub struct InputCommands<K> {
@@ -81,7 +89,8 @@ pub struct InputCommands<K> {
 
 impl<K: InputKey + Send + Sync + 'static> InputCommands<K> {
     /// Replaces prior injected input on the target map, using exclusive input mode.
-    /// The caller selects the target map and when to apply this tick's commands.
+    /// Call before the input update that will process this tick's values. The
+    /// caller selects the target map and tick ordering.
     pub fn apply(&self, bindings: &mut InputBindings<K>) {
         bindings.set_mock_mode(MockMode::Exclusive);
         bindings.clear_injected();

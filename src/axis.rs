@@ -1,4 +1,9 @@
-//! Axis Like related types.
+//! Scalar and two-dimensional action bindings.
+//!
+//! An [`AxisBinding`] samples one input or a positive/negative pair. A
+//! [`ValueBinding`] combines scalar inputs, and a [`DualValueBinding`]
+//! combines X and Y inputs for movement or aiming. Modifier stacks shape
+//! each sample before aggregation and can also shape the aggregate result.
 use std::time::Duration;
 
 use bevy::{
@@ -15,7 +20,10 @@ use crate::{
     button::{ActionableState, ButtonBindingKind, ButtonChord, ButtonState},
 };
 
-/// Allows you to customize the behavior of an axis.
+/// Transforms a sampled or aggregated axis value.
+///
+/// Modifiers run in insertion order. Built-in modifiers can be serialized
+/// with the `serde` feature. Function-pointer variants require application code.
 #[allow(unpredictable_function_pointer_comparisons)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Debug, Clone, PartialEq, Reflect)]
@@ -132,8 +140,9 @@ pub enum MouseAxis {
     ScrollY,
 }
 
-/// A Binding to a [`BevyInputKind`] that will be used as an axis, or binding to 2
-/// [`ButtonBindingKind`] that simulate an axis using to button-likes.
+/// The source for one scalar sample, either a physical input or a button pair.
+///
+/// A pair computes positive minus negative, with each pressed part worth one.
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Debug, Clone, PartialEq, Reflect)]
 pub enum AxisBindingKind {
@@ -552,10 +561,12 @@ impl From<(BevyInputKind, BevyInputKind)> for AxisBinding {
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Clone, Copy, Debug, Default, Reflect)]
 pub enum AxisAggregation {
+    /// Averages the nonzero samples.
     #[default]
     Average,
     /// Selects the strongest sample. Ties preserve binding order.
     MaxAbs,
+    /// Sums the samples and clamps the result to `-1.0..=1.0`.
     SumClamped,
 }
 
@@ -564,12 +575,18 @@ pub enum AxisAggregation {
 #[derive(Clone, Copy, Debug, Default, Reflect)]
 #[reflect(opaque)]
 pub enum AxisEvent<T: Clone + Send + Sync + 'static> {
+    /// Resolve and store the axis value for polling.
     #[default]
     None,
+    /// When the resolved value first becomes nonzero.
     WhenNonZero,
+    /// When the resolved value returns to zero.
     WhenZero,
+    /// Whenever the resolved value changes.
     WhenChanged,
+    /// Every update with a nonzero resolved value.
     WhileNonZero,
+    /// Evaluate an application predicate on the resolved value each update.
     #[cfg_attr(feature = "serde", serde(skip))]
     Custom(fn(T) -> bool),
 }

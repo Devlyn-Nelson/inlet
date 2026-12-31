@@ -139,7 +139,10 @@ impl<K: Send + Sync + 'static> Default for InputHandler<K> {
     }
 }
 
-/// Disables processing for the entity’s `InputBindings<K>` and clears their state.
+/// Disables processing for this entity's [`crate::InputBindings<K>`] and clears its state.
+///
+/// Remove the component to resume. Buttons that are already held must release
+/// before they can activate the map again. Other action key types are independent.
 #[derive(Debug, Component)]
 pub struct DisableInputManager<K>(PhantomData<K>);
 

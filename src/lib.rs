@@ -1,16 +1,25 @@
-//! Action bindings for Bevy 0.20. Map keyboard, mouse, gamepad, touch, or
-//! virtual devices to buttons, scalar axes, and two-dimensional axes.
+//! Inlet maps keyboard, mouse, gamepad, touch, and virtual inputs to named
+//! actions in Bevy 0.20. Keep game systems reading actions such as `Jump` or
+//! `Move` so a remap, a controller, or a replay can drive the same gameplay.
 //!
 //! See the [migration guides](https://github.com/Devlyn-Nelson/inlet/blob/main/MIGRATING.md)
-//! for upgrades between public releases.
+//! for upgrades between releases.
+//!
+//! - [Start with a map](#quick-start)
+//! - [Bindings and events](#bindings-and-events) and [chords and combos](#chords-and-combos)
+//! - [Menus, vehicles, and input contexts](#menus-vehicles-and-input-contexts)
+//! - [Local multiplayer and device prompts](#local-multiplayer-and-device-prompts)
+//! - [Rebinding and saving controls](#rebinding-and-saving-controls)
+//! - [Tests, AI, and replays](#tests-ai-and-replays) and [fixed ticks](#fixed-ticks-and-input-commands)
+//! - [Cargo features](#cargo-features) and [examples](#examples)
 //!
 //! ## Quick start
 //!
-//! Install one [`InputManagementPlugin`] for each action enum, then attach
-//! [`InputBindings`] to each controlled entity. Each action can have multiple
-//! inputs, including chords and combos.
+//! Install one [`InputManagementPlugin`] per action enum. Attach
+//! [`InputBindings`] to each controlled entity. An entity can carry maps
+//! for several action enums, such as gameplay, menus, and vehicles.
 //!
-//! ```
+//! ```rust
 //! use bevy::{input::InputPlugin, prelude::*};
 //! use inlet::{InputBindings, InputManagementPlugin, axis::AxisBinding};
 //!
@@ -22,83 +31,549 @@
 //!
 //! let mut app = App::new();
 //! app.add_plugins((MinimalPlugins, InputPlugin, InputManagementPlugin::<Action>::new()));
-//! let player = app.world_mut().spawn(InputBindings::new()
-//!     .with_action_binding(Action::Jump, KeyCode::Space.into())
-//!     .with_dual_value_binding(Action::Move, (
-//!         AxisBinding::keyboard_da(),
-//!         AxisBinding::keyboard_ws(),
-//!     ).into())
-//! ).id();
+//!
+//! let controls = InputBindings::new()
+//!     .with_action_binding(
+//!         Action::Jump,
+//!         vec![KeyCode::Space.into(), GamepadButton::South.into()].into(),
+//!     )
+//!     .with_dual_value_binding(
+//!         Action::Move,
+//!         (AxisBinding::keyboard_da(), AxisBinding::keyboard_ws()).into(),
+//!     );
+//! let player = app.world_mut().spawn(controls).id();
+//!
+//! // Simulate Space in this example.
 //! app.world_mut().resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::Space);
 //! app.update();
-//! let inputs = app.world().get::<InputBindings<Action>>(player).unwrap();
-//! assert!(inputs.just_pressed(&Action::Jump));
+//!
+//! let input = app.world().get::<InputBindings<Action>>(player).unwrap();
+//! assert!(input.just_pressed(&Action::Jump));
+//! assert_eq!(input.get_dual_value(&Action::Move), Vec2::ZERO);
 //! ```
 //!
-//! Read actions in `Update` or from a `PreUpdate` system ordered after
-//! [`InletSystems::All`]. Use `InletSystems::<Action>::map()` to condition one
-//! action enum's processing. A skipped or disabled map clears its state and
-//! waits for its held buttons to release before accepting them again.
+//! A game using Bevy's `DefaultPlugins` already has `InputPlugin`. Read
+//! resolved actions in `Update`, or order a `PreUpdate` reader after
+//! [`InletSystems::All`]. An action's playback, repeat, and combo timing
+//! normally use Bevy's real-time clock.
 //!
-//! Buttons can emit [`InletEvent`] messages on press, release, duration
-//! thresholds, or repeat intervals. Axes have optional modifier stacks, event
-//! conditions, and aggregation policies. Mouse motion and scroll are raw
-//! deltas. A dual-axis action's scalar value is its vector length.
+//! ## Bindings and events
 //!
-//! ## Clash and combo settings
+//! | Binding | Read it with | Example use |
+//! | --- | --- | --- |
+//! | [`ActionBinding`] | `just_pressed`, `pressed`, `just_released` | Jump once on press or aim while held |
+//! | [`ValueBinding`] | `get_value` | Throttle, zoom, or horizontal look |
+//! | [`DualValueBinding`] | `get_dual_value` | Movement, aiming, or a menu cursor |
 //!
-//! A [`button::ButtonChord`] requires all its buttons at once. [`ClashSettings`]
-//! chooses between immediate resolution, buffering shared inputs, buffering
-//! all inputs, and allowing overlapping presses. Buffered taps released
-//! before the delay elapses are discarded. Chord regression lets shorter
-//! chords regain input when longer ones release.
+//! A nonzero axis also has button-style press and release edges. A dual
+//! axis's scalar value is its vector length. Use [`InputBindings::action_state`]
+//! when a controls menu needs to distinguish an unbound action (`None`)
+//! from a bound action that is released.
 //!
-//! A [`button::ButtonCombo`] advances on new presses. [`ComboSettings`] controls
-//! the timeout and whether a new press outside the combo interrupts it or
-//! adjacent steps must release. [`ActionCombo`] follows mapped actions on
-//! the same entity and action enum, including injected input. Apply settings to an entity or use
-//! [`DefaultClashSettings`] and [`DefaultComboSettings`] for defaults.
+//! Use `KeyCode` for a physical key position, such as WASD movement across
+//! keyboard layouts. Use Bevy's logical `Key` for a character-based shortcut.
+//! [`axis::AxisBinding`] provides keyboard pairs, mouse motion and scroll,
+//! gamepad sticks and triggers, and raw [`TouchAxis`] coordinates or motion.
+//! Mouse and touch deltas are raw values. Inlet's touch axes follow the
+//! active contact with the lowest ID. For a digital touch binding, use
+//! `BevyInputKind::Button(BevyButtonKind::Touch)`.
 //!
-//! ## Menus and controls
+//! ### Combining and shaping axes
 //!
-//! Assign maps to an [`InputContext`] with `with_context`. Multiple action
-//! enums can share a context. Push it onto [`ActiveContexts`] to enable its
-//! maps, with optional consumption of bound inputs from lower layers for
-//! the same player. Removing a context releases its bindings. A button
-//! held during a context switch stays blocked until released. Analog axis
-//! bindings carry over immediately.
+//! Modifiers run in order on each input before aggregation. The action's
+//! own modifiers run on the result. Use a dead zone to suppress drift,
+//! inversion for camera preferences, and sensitivity for different input
+//! scales. The [`AxisAggregation`](axis::AxisAggregation) policies apply
+//! per axis.
 //!
-//! Use `AxisBinding::while_held` or `DualValueBinding::while_held` to route
-//! axes with a control chord. Use `ActiveContexts::push_while_held` to route
-//! between action enums. Menu navigation can use a stick as a D-pad via
-//! `BevyAxisButton::stick_as_dpad` with `ButtonEventBinding::RepeatAfter`.
+//! - `Average` averages the nonzero inputs and is the default.
+//! - `MaxAbs` takes the strongest input, with ties resolved in binding order.
+//!   This keeps a slightly tilted stick from slowing full-speed keyboard movement.
+//! - `SumClamped` adds inputs and clamps the result to `-1.0..=1.0`.
 //!
-//! [`InputCapture`] picks up a new physical or virtual input for rebinding.
-//! Use `get_binding_mut`, `replace_bindings`, and `conflicts` on
-//! [`InputBindings`] to edit the map and inspect shared inputs. The optional
-//! `serde` feature serializes built-in bindings and scripts. Function-pointer
-//! variants require application code and are skipped by serde.
+//! A radial dead zone uses the final vector's length. It keeps a movement
+//! stick's neutral region round, and preserves vectors outside that region.
 //!
-//! Use [`LastInputDevice`] for input prompts.
-//! Call `last.for_player(player_index)` for a specific player or `last.get()`
-//! for prompts shared by the whole app. Pass `device.kind()` to
-//! [`InputBindings::input_kinds_for_device`] to get the current inputs for an
-//! action. A gamepad device also identifies its Bevy entity. The player's
-//! `InputSource` determines which devices can update their prompts.
+//! ```rust
+//! use inlet::axis::{AxisAggregation, AxisBinding, DualValueBinding};
 //!
-//! ## Testing and simulation
+//! let movement = DualValueBinding::from((
+//!     vec![AxisBinding::keyboard_da(), AxisBinding::gamepad_left_stick_x()],
+//!     vec![AxisBinding::keyboard_ws(), AxisBinding::gamepad_left_stick_y()],
+//! ))
+//! .with_aggregation(AxisAggregation::MaxAbs)
+//! .with_radial_dead_zone(0.15);
+//! ```
 //!
-//! [`InputSource`] selects devices for an entity. [`AutoAssignGamepad`]
-//! opts into player-index-based assignment. Use [`VirtualInput`] to exercise
-//! the device pipeline, or inject semantic actions through [`InputBindings`]
-//! and [`InjectAction`]. Exclusive mode isolates the map from devices.
-//! Headless apps can use these APIs without Bevy's `InputPlugin`.
+//! ### Holds, repeat, and messages
 //!
-//! [`InputRecorder`] creates an [`InputScript`] that [`InputPlayback`] can
-//! play back with its recorded update durations. An opt-in [`FixedInput`]
-//! queues transitions for `FixedUpdate` consumers. Its [`InputCommands`]
-//! can be serialized with the `serde` feature for networking or prediction.
-//! The `testing` feature provides a small Bevy test harness.
+//! Polling is convenient when applying movement every update. Use an
+//! [`InletEvent`] message when systems need to react to a press, a release,
+//! a charge threshold, or repeated menu navigation. Read messages with
+//! `MessageReader<InletEvent<Action>>`. Each message contains the action,
+//! player index, typed [`TriggerValue`], and timing information.
+//!
+//! - `WhenPressed` fires on the press edge. `WhilePressed` fires every
+//!   update while held, including the first.
+//! - `WhenReleased` includes the completed hold duration. Use it for an
+//!   attack whose power depends on how long the player held the button.
+//! - `when_pressed_for(duration)` fires once when a hold reaches the
+//!   threshold and rearms on release. Use it for a charged jump.
+//!   `WhilePressedFor` and `PressedRange` cover sustained or bounded holds.
+//!   `CapturePressDuration` reports the ongoing hold after the first update.
+//! - `RepeatAfter { delay, rate }` fires on press, waits for the delay, then
+//!   emits at most once per update at the given rate. It suits inventory
+//!   navigation. `with_auto_hold` on an action binding extends short
+//!   presses to a minimum duration.
+//! - [`AxisEvent`](axis::AxisEvent) can report a transition to nonzero or
+//!   zero, any change, every nonzero update, or a custom predicate. Use
+//!   `WhenChanged` for a slider that updates only when the throttle changes.
+//!
+//! This map turns a downward stick tilt into a repeating menu action. The
+//! stick presses at a magnitude of 0.5 and releases at 0.3, so small
+//! fluctuations near the press threshold leave the menu selection stable.
+//!
+//! ```rust
+//! use std::time::Duration;
+//! use bevy::prelude::{GamepadAxis, KeyCode, Local, MessageReader};
+//! use inlet::{
+//!     InletEvent, InputBindings,
+//!     button::{BevyAxisButton, ButtonBinding, ButtonEventBinding, StickDirection},
+//! };
+//!
+//! let down = BevyAxisButton::stick_as_dpad(GamepadAxis::LeftStickY, StickDirection::Negative);
+//! let menu = InputBindings::new().with_action_binding(
+//!     "next_item",
+//!     (
+//!         vec![KeyCode::ArrowDown.into(), ButtonBinding::Single(down.into())],
+//!         ButtonEventBinding::RepeatAfter {
+//!             delay: Duration::from_millis(350),
+//!             rate: Duration::from_millis(100),
+//!         },
+//!     ).into(),
+//! );
+//!
+//! // Add this reader to Update in the inventory screen.
+//! fn advance_selection(mut events: MessageReader<InletEvent<&'static str>>, mut row: Local<usize>) {
+//!     for event in events.read() {
+//!         if event.kind == "next_item" {
+//!             *row = (*row + 1) % 8;
+//!         }
+//!     }
+//! }
+//! ```
+//!
+//! Use [`SuppressInletEvents`] when a map should still resolve and expose
+//! actions through polling, such as a local replay ghost with its own
+//! movement system.
+//!
+//! ## Chords and combos
+//!
+//! A [`ButtonChord`](button::ButtonChord) requires simultaneous inputs,
+//! such as Shift + E for a special interaction. A
+//! [`ButtonCombo`](button::ButtonCombo) matches an ordered sequence of
+//! device press edges, such as an arrow-key cheat code. A repeated step
+//! requires a fresh press.
+//!
+//! Use [`ClashSettings`] to choose how overlapping bindings compete.
+//!
+//! | Strategy | Effect |
+//! | --- | --- |
+//! | `Unbuffered` (default) | Resolves immediately and gives a longer active chord priority. |
+//! | `BufferClashing(delay)` | Waits on shared inputs or chord members to give a chord time to form. |
+//! | `BufferAll(delay)` | Buffers all inputs. |
+//! | `Disabled` | Lets overlapping button bindings activate together. |
+//!
+//! `None` as a buffer delay means one update. A tap released before the
+//! buffer expires is discarded. Turn on chord regression to let a shorter
+//! binding regain a still-held key after a longer chord releases. Use
+//! [`DefaultClashSettings`] as a resource, or add a `ClashSettings`
+//! component to override it on an entity.
+//!
+//! [`ComboSettings`] controls the time between steps (250 ms by default),
+//! whether a new press outside the sequence interrupts it, and whether
+//! adjacent steps must release. An unrelated hold leaves combo progress alone. Use [`DefaultComboSettings`] or an entity's
+//! `ComboSettings` component to change the defaults.
+//!
+//! Use [`ActionCombo`] when a sequence should follow remapped actions,
+//! regardless of which device generated them. For example, dash then jump
+//! can launch a diagonal jump on both keyboard and controller. Register
+//! each step and an output button on the same entity and action map.
+//! An action combo can feed another action combo, with cycles rejected at
+//! registration.
+//!
+//! ```rust
+//! use std::time::Duration;
+//! use bevy::prelude::{GamepadButton, KeyCode};
+//! use inlet::{ActionCombo, ComboSettings, InputBindings, button::{ActionBinding, ButtonEventBinding}};
+//!
+//! let mut map = InputBindings::new()
+//!     .with_action_binding("dash", vec![KeyCode::ShiftLeft.into(), GamepadButton::East.into()].into())
+//!     .with_action_binding("jump", vec![KeyCode::Space.into(), GamepadButton::South.into()].into())
+//!     .with_action_binding(
+//!         "diagonal_jump",
+//!         ActionBinding::new(vec![], ButtonEventBinding::WhenPressed),
+//!     );
+//!
+//! map.register_action_combo(
+//!     "diagonal_jump",
+//!     ActionCombo::new(["dash", "jump"])
+//!         .with_settings(ComboSettings::default().with_tolerance(Duration::from_millis(350))),
+//! ).unwrap();
+//! ```
+//!
+//! ## Menus, vehicles, and input contexts
+//!
+//! Name related maps with [`InputBindings::with_context`]. Activate the
+//! name using [`ActiveContexts::push`]. Contexts work across action enums,
+//! so a pause screen can cover movement, camera, and interaction maps.
+//! The top layer has priority. Maps without a context sit below all named
+//! layers and need no activation.
+//!
+//! - `push(context, true)` consumes inputs bound by that context for
+//!   lower layers of the same [`PlayerIndex`]. Unbound inputs reach lower
+//!   layers. For example, an inventory can take the D-pad while leaving
+//!   camera look available.
+//! - `push(context, false)` lets the named context and lower layers share
+//!   inputs. Use it for an overlay that should observe a shortcut.
+//! - `remove(context)` deactivates a named layer. `pop()` removes the top
+//!   layer. To pause all maps in a named gameplay context, remove that
+//!   context and push it again on resume.
+//! - `set_context(None)` detaches a map from its layer and puts it back
+//!   among the maps that need no activation.
+//!
+//! A deactivated map clears its state and combo progress. Held buttons
+//! stay blocked through a layer switch until they are released. This keeps
+//! the Escape press that closes a settings page from also closing the
+//! pause menu. Analog values can carry across the switch. Use
+//! [`axis::AxisBinding::wait_for_neutral_on_activation`] when a stick
+//! should return to neutral first, such as when handing control back to a
+//! vehicle.
+//!
+//! ```rust
+//! use bevy::{input::InputPlugin, prelude::*};
+//! use inlet::{ActiveContexts, InputBindings, InputContext, InputManagementPlugin};
+//!
+//! #[derive(Clone, Copy, PartialEq, Eq, Hash)]
+//! enum Game { Pause }
+//! #[derive(Clone, Copy, PartialEq, Eq, Hash)]
+//! enum Menu { Close }
+//!
+//! const GAMEPLAY: InputContext = InputContext("gameplay");
+//! const INVENTORY: InputContext = InputContext("inventory");
+//!
+//! let mut app = App::new();
+//! app.add_plugins((
+//!     MinimalPlugins, InputPlugin,
+//!     InputManagementPlugin::<Game>::new(), InputManagementPlugin::<Menu>::new(),
+//! ));
+//! let player = app.world_mut().spawn((
+//!     InputBindings::new().with_context(GAMEPLAY)
+//!         .with_action_binding(Game::Pause, KeyCode::Escape.into()),
+//!     InputBindings::new().with_context(INVENTORY)
+//!         .with_action_binding(Menu::Close, KeyCode::Escape.into()),
+//! )).id();
+//! {
+//!     let mut contexts = app.world_mut().resource_mut::<ActiveContexts>();
+//!     contexts.push(GAMEPLAY, false);
+//!     contexts.push(INVENTORY, true);
+//! }
+//! app.update();
+//! app.world_mut().resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::Escape);
+//! app.update();
+//! assert!(app.world().get::<InputBindings<Menu>>(player).unwrap().just_pressed(&Menu::Close));
+//!
+//! app.world_mut().resource_mut::<ActiveContexts>().remove(INVENTORY);
+//! app.update();
+//! assert!(!app.world().get::<InputBindings<Game>>(player).unwrap().pressed(&Game::Pause));
+//! ```
+//!
+//! For a single entity and action map, insert
+//! [`DisableInputManager<K>`](manager::DisableInputManager) to disable it and
+//! remove that component to resume. Use `InletSystems::<Action>::map()`
+//! with `run_if` to gate one action enum across entities. Both paths
+//! clear state and require held buttons to release on resume.
+//!
+//! Inlet contexts govern mapped actions. For chat or console fields, the
+//! application handles text editing, IME, and when to read Bevy's raw keyboard
+//! messages. Deactivate the named gameplay context while the field has focus.
+//!
+//! ### Route a stick or mouse while a button is held
+//!
+//! Use `AxisBinding::while_held` for one axis or
+//! `DualValueBinding::while_held` for a pair in the same map. For example,
+//! holding LB can give a scout drone the player's left stick. The longest
+//! matching guard wins, so LB + RB can select a third mode. The axis moves
+//! to the guarded binding on press and returns on release, even if it's
+//! already deflected. Use `wait_until_centered` on the guarded binding to
+//! require neutral before the previous binding resumes.
+//!
+//! Use `ActionBinding::mode_switch` when the HUD or camera should respond
+//! to the guard itself, even at a standstill. The mode switch reports
+//! ordinary action edges and can emit events. It participates independently
+//! of button clashes. A regular binding on the guard button follows the
+//! map's clash settings. For routing between action enums, register a
+//! consuming layer with [`ActiveContexts::push_while_held`].
+//!
+//! ```rust
+//! use bevy::prelude::GamepadButton;
+//! use inlet::{
+//!     InputBindings,
+//!     axis::AxisBinding,
+//!     button::{ActionBinding, ButtonChord, ButtonEventBinding},
+//! };
+//!
+//! let lb = ButtonChord::new(vec![GamepadButton::LeftTrigger.into()]);
+//! let controls = InputBindings::new()
+//!     .with_dual_value_binding("move", AxisBinding::gamepad_left_stick())
+//!     .with_dual_value_binding("fly", AxisBinding::gamepad_left_stick().while_held(lb.clone()))
+//!     .with_action_binding("scout_camera", ActionBinding::mode_switch(lb, ButtonEventBinding::WhenPressed));
+//! ```
+//!
+//! Bevy calls LB `LeftTrigger` and LT `LeftTrigger2`. The
+//! `gamepad_left_trigger()` helper reads the analog trigger axis.
+//!
+//! ## Local multiplayer and device prompts
+//!
+//! [`InputSource`] selects which physical and virtual devices an entity
+//! can read. The default accepts keyboard and mouse, touch, all connected
+//! gamepads, and virtual input. For couch co-op, set
+//! [`GamepadSelection::None`] on the keyboard player's map and
+//! `GamepadSelection::One(gamepad_entity)` on a controller player's map.
+//! Disable keyboard and mouse and touch on the controller map to keep the
+//! two players separate.
+//!
+//! ```rust
+//! use bevy::prelude::Entity;
+//! use inlet::{GamepadSelection, InputSource, PlayerIndex};
+//!
+//! fn co_op_sources(pad: Entity) -> [(PlayerIndex, InputSource); 2] {
+//!     [
+//!         (PlayerIndex(0), InputSource { gamepads: GamepadSelection::None, touch: false, ..InputSource::default() }),
+//!         (PlayerIndex(1), InputSource {
+//!             keyboard_mouse: false,
+//!             touch: false,
+//!             gamepads: GamepadSelection::One(pad),
+//!             virtual_input: false,
+//!         }),
+//!     ]
+//! }
+//! ```
+//!
+//! Give related entities the same [`PlayerIndex`] so their contexts and
+//! prompts agree. Inlet assigns an available index when a map is added to
+//! an entity without one. Use explicit indexes for persistent player slots.
+//! [`AutoAssignGamepad`] fills empty controller slots in player-index
+//! order. Listen for [`InletDeviceLost`] to show a reconnect prompt when an
+//! assigned controller disconnects.
+//!
+//! [`LastInputDevice`] lets split-screen players see their own controls.
+//! Call `for_player(index)` for a player's device, or `get()` for shared
+//! prompts such as a title screen. The player's sources determine which
+//! physical devices can update the player entry. Shared devices can update
+//! each player who accepts them. The gamepad variant includes the Bevy
+//! entity, which a game can use to select a controller glyph set. Device
+//! tracking filters stick drift and small pointer motion. Virtual input,
+//! action injection, and playback leave prompts alone.
+//!
+//! Use current bindings for display so a remap immediately changes the
+//! prompt. [`InputBindings::input_kinds_for_device`] provides inputs for the
+//! selected family in binding order. `Display` on [`BevyInputKind`]
+//! provides text labels if the game has no glyph for an input.
+//!
+//! ```rust
+//! use inlet::{InputBindings, InputDeviceKind, LastInputDevice, PlayerIndex};
+//!
+//! fn jump_prompt(
+//!     last: &LastInputDevice,
+//!     player: PlayerIndex,
+//!     bindings: &InputBindings<&'static str>,
+//! ) -> Option<String> {
+//!     let family = last.for_player(player)
+//!         .map(|device| device.kind())
+//!         .unwrap_or(InputDeviceKind::KeyboardMouse);
+//!     bindings.input_kinds_for_device(&"jump", family)
+//!         .next()
+//!         .map(|input| input.to_string())
+//! }
+//! ```
+//!
+//! ## Rebinding and saving controls
+//!
+//! For a “press a key” screen, call [`InputCapture::begin_for`] with the
+//! target entity and an axis threshold. Capture uses the entity's source
+//! settings, including virtual inputs. `begin` listens across physical
+//! devices. Keep polling `is_waiting` or `take` in later updates. Inputs
+//! held during the first sample must release before they can be captured.
+//! Call `cancel` if the player backs out.
+//!
+//! Use `register_action_binding` to replace a button action in one step,
+//! or `get_binding_mut` to edit a single alternative and keep its other
+//! inputs and event condition. `replace_bindings` swaps a whole layout,
+//! `remove_binding` unbinds one action, and `clear` removes all bindings.
+//! Use `conflicts()` to list physical inputs shared by multiple actions.
+//! A game can flag a conflict in the UI and let the player choose what to
+//! keep.
+//!
+//! ```rust
+//! use inlet::{BevyInputKind, InputBindings, InputCapture, button::ButtonBinding};
+//!
+//! fn apply_jump_capture(capture: &mut InputCapture, bindings: &mut InputBindings<&'static str>) {
+//!     if let Some(input @ BevyInputKind::Button(_)) = capture.take() {
+//!         bindings.register_action_binding("jump", ButtonBinding::from(input).into());
+//!     }
+//! }
+//! ```
+//!
+//! With `serde`, save action keys and their [`InputBinding`] values, for
+//! example as a list of key/binding pairs in your settings file. Restore
+//! the list with `replace_bindings`. Keep named contexts, derived
+//! `ActionCombo` definitions, and device assignments in application setup.
+//! Custom function-pointer predicates and modifiers require application
+//! code. Prefer built-in thresholds, conditions, and modifiers for saved
+//! user bindings.
+//!
+//! This JSON example uses `serde_json` to round-trip a layout.
+//!
+//! ```rust
+//! # #[cfg(feature = "serde")]
+//! # {
+//! use bevy::prelude::KeyCode;
+//! use inlet::{InputBinding, InputBindings};
+//!
+//! let map = InputBindings::new().with_action_binding(String::from("jump"), KeyCode::KeyJ.into());
+//! let json = serde_json::to_string(&map.iter().collect::<Vec<_>>()).unwrap();
+//! let saved: Vec<(String, InputBinding)> = serde_json::from_str(&json).unwrap();
+//! let mut restored = InputBindings::new();
+//! restored.replace_bindings(saved);
+//! assert_eq!(restored.get_binding(&String::from("jump")).unwrap().input_kinds(), [KeyCode::KeyJ.into()]);
+//! # }
+//! ```
+//!
+//! ## Tests, AI, and replays
+//!
+//! Use [`VirtualInput`] to simulate a device through the whole binding
+//! pipeline. This is useful for testing a menu chord or a remapped control.
+//! Set [`InputSource::VIRTUAL_ONLY`] on that entity to isolate its input.
+//! For an AI player or scripted tutorial, inject the action directly with
+//! `press`, `release`, `tap`, `hold`, `hold_frames`, `set_value`, or
+//! `set_dual_value`. Other systems can send [`InjectAction`] to an
+//! entity. Resolved action combos and events see these inputs.
+//!
+//! [`MockMode::Merge`] combines button injections with device buttons
+//! and lets injected axis values override device values.
+//! [`MockMode::Exclusive`] processes only injections. Call
+//! `snapshot()` to observe every mapped action's value, state, and
+//! optional held duration, such as for test assertions or a debugging HUD.
+//!
+//! ```rust
+//! use bevy::prelude::*;
+//! use inlet::{InputBindings, InputManagementPlugin, MockMode};
+//!
+//! let mut app = App::new();
+//! app.add_plugins((MinimalPlugins, InputManagementPlugin::<&'static str>::new()));
+//! let player = app.world_mut().spawn(
+//!     InputBindings::new()
+//!         .with_mock_mode(MockMode::Exclusive)
+//!         .with_action_binding("jump", KeyCode::Space.into()),
+//! ).id();
+//! let mut map = app.world_mut().get_mut::<InputBindings<&'static str>>(player).unwrap();
+//! assert!(map.tap(&"jump"));
+//! app.update();
+//! assert!(app.world().get::<InputBindings<&'static str>>(player).unwrap().just_pressed(&"jump"));
+//! ```
+//!
+//! Headless apps can use these paths without Bevy's `InputPlugin`.
+//! The optional `testing` feature includes `testing::test_app`,
+//! key helpers, virtual axis helpers, and frame stepping. Use Bevy's
+//! `TimeUpdateStrategy::ManualDuration` to test a charge or repeat delay
+//! deterministically.
+//!
+//! ### Record a ghost or replay a bug
+//!
+//! Add [`InputRecorder<K>`](InputRecorder) alongside the player's map.
+//! It starts recording on insertion. Use `pause` and `resume` to select
+//! which updates to record, and take the resulting [`InputScript`] from
+//! `recorder.script`. Add [`InputPlayback`] with that script to a map with
+//! the same action keys and value types. Built-in replay uses the recorded
+//! input durations for holds and combos and advances one recorded frame
+//! per input update. Playback can run once, repeat a number of times, or
+//! loop. When playback finishes or stops, its inputs are released on the
+//! next input update.
+//!
+//! ```rust
+//! use bevy::prelude::*;
+//! use inlet::{InputBindings, InputManagementPlugin, InputPlayback, InputRecorder, PlaybackRepeat};
+//!
+//! let mut app = App::new();
+//! app.add_plugins((MinimalPlugins, InputManagementPlugin::<&'static str>::new()));
+//! let bindings = || InputBindings::new().with_action_binding("jump", KeyCode::Space.into());
+//! let mut live = bindings();
+//! live.tap(&"jump");
+//! let player = app.world_mut().spawn((live, InputRecorder::<&'static str>::default())).id();
+//! app.update();
+//!
+//! let mut recorder = app.world_mut().get_mut::<InputRecorder<&'static str>>(player).unwrap();
+//! recorder.pause();
+//! let script = std::mem::take(&mut recorder.script);
+//! let ghost = app.world_mut().spawn((bindings(), InputPlayback::new(script, PlaybackRepeat::Once))).id();
+//! app.update();
+//! assert!(app.world().get::<InputBindings<&'static str>>(ghost).unwrap().just_pressed(&"jump"));
+//! app.update();
+//! assert!(app.world().get::<InputBindings<&'static str>>(ghost).unwrap().just_released(&"jump"));
+//! ```
+//!
+//! For a racing ghost, start it from the same position and advance game
+//! simulation with the original timing. The script stores input values
+//! and input durations. The game manages its world state and RNG. With
+//! `serde`, scripts and frames can be saved or constructed outside the game.
+//!
+//! ### Fixed ticks and input commands
+//!
+//! If jumping runs in `FixedUpdate`, attach [`FixedInput<K>`](FixedInput)
+//! to the entity alongside its map. It queues transitions until a tick
+//! can read them, with at most one queued edge per action per tick. This
+//! preserves a tap across an update with no physics tick and avoids
+//! repeating the same edge across multiple ticks. Read it in
+//! `FixedUpdate`, or in `FixedPreUpdate` after [`FixedInletSystems`].
+//!
+//! ```rust
+//! use bevy::prelude::*;
+//! use inlet::{FixedInput, InputBindings, InputManagementPlugin};
+//!
+//! fn fixed_jump(mut players: Query<(&FixedInput<&'static str>, &mut Transform)>) {
+//!     for (input, mut transform) in &mut players {
+//!         if input.just_pressed(&"jump") {
+//!             transform.translation.y += 1.0;
+//!         }
+//!     }
+//! }
+//!
+//! let mut app = App::new();
+//! app.add_plugins((MinimalPlugins, InputManagementPlugin::<&'static str>::new()));
+//! app.add_systems(FixedUpdate, fixed_jump);
+//! app.world_mut().spawn((
+//!     InputBindings::new().with_action_binding("jump", KeyCode::Space.into()),
+//!     FixedInput::<&'static str>::default(),
+//!     Transform::default(),
+//! ));
+//! ```
+//!
+//! Use `fixed.commands(player_index, tick)` to create [`InputCommands`]
+//! for prediction, networking, or a headless simulation. With `serde`,
+//! commands can be serialized. `commands.apply(&mut map)` replaces
+//! prior injected values and puts the destination map in exclusive mode.
+//! Apply it before the input update that should process that tick's values.
+//! The application selects the destination and owns tick ordering.
+//!
+//! ## Cargo features
+//!
+//! | Feature | Use |
+//! | --- | --- |
+//! | `serde` | Serialize built-in bindings, action snapshots, scripts, and tick commands. |
+//! | `testing` | Enable the deterministic test helpers. |
+//! | `inlet_log` | Enable input diagnostics, including messages about unbound action lookups. |
+//! | `examples` | Enable Bevy's rendering and UI features for the graphical examples. |
 //!
 //! ## Examples
 //!
@@ -205,7 +680,7 @@ use crate::{
 pub enum InputValue {
     /// Input was a button.
     Pressed(bool),
-    /// Input was a axis.
+    /// The action produced a scalar value.
     Value(f32),
 }
 
@@ -559,7 +1034,15 @@ pub fn pressed_to_value(pressed: bool) -> f32 {
     if pressed { 1.0 } else { 0.0 }
 }
 
-/// Map actions `K` to an [`InputBinding`].
+/// Maps action keys to button, scalar, or two-dimensional bindings on one entity.
+///
+/// Install an [`InputManagementPlugin<K>`] for each action key type. An entity
+/// can carry several maps using different key types. Read the resolved actions
+/// in `Update` or after [`InletSystems::All`] in `PreUpdate`.
+///
+/// Use [`Self::with_context`] to activate a map as part of a named layer,
+/// [`Self::replace_bindings`] to load a layout, and [`Self::snapshot`] for
+/// a complete set of the current action states.
 #[derive(Debug, Component)]
 #[require(InputHandler<K>)]
 pub struct InputBindings<K: Send + Sync + 'static> {
@@ -609,6 +1092,7 @@ where
         }
     }
 
+    /// Assigns this map to a named layer managed by [`ActiveContexts`].
     pub fn with_context(mut self, context: InputContext) -> Self {
         self.set_context(Some(context));
         self
@@ -630,13 +1114,17 @@ where
         }
     }
 
-    /// Replaces the map in the order yielded by the supplied iterator.
+    /// Replaces the bindings in iterator order and resets sampled and injected input.
+    ///
+    /// Context membership and the map's mock mode are preserved. An action combo
+    /// remains registered if its output is still a button and all steps are mapped.
     pub fn replace_bindings(&mut self, bindings: impl IntoIterator<Item = (K, InputBinding)>) {
         self.bindings = bindings.into_iter().collect();
         self.injected.clear();
         self.reset();
     }
 
+    /// Removes an action binding and any injection targeting that action.
     pub fn remove_binding(&mut self, action: &K) -> Option<InputBinding> {
         self.injected.shift_remove(action);
         let removed = self.bindings.shift_remove(action);
@@ -644,12 +1132,16 @@ where
         removed
     }
 
+    /// Removes every binding and clears semantic injections.
     pub fn clear(&mut self) {
         self.bindings.clear();
         self.injected.clear();
         self.changed = true;
     }
 
+    /// Edits an action binding in place. Inlet refreshes its input lookup on the next update.
+    ///
+    /// Use this to replace one alternative while keeping the rest of the action's configuration.
     pub fn get_binding_mut(&mut self, action: &K) -> Option<&mut InputBinding> {
         let binding = self.bindings.get_mut(action)?;
         self.changed = true;
@@ -707,6 +1199,7 @@ where
         state
     }
 
+    /// Adds a binding or returns the binding it replaced. Clears any injection for this action.
     pub fn register_binding(&mut self, name: K, bindings: InputBinding) -> Option<InputBinding> {
         self.changed = true;
         self.injected.shift_remove(&name);
@@ -755,7 +1248,7 @@ where
     pub fn get_binding(&self, name: &K) -> Option<&InputBinding> {
         self.bindings.get(name)
     }
-    /// Returns a [`ButtonState`] that describes the state if the [`InputBinding`] mapped to key `K`.
+    /// Returns the action state, using released for an unbound key. See [`Self::action_state`] to distinguish it.
     pub fn get_action_state(&self, name: &K) -> ButtonState {
         self.action_state(name).unwrap_or_default()
     }
@@ -805,10 +1298,12 @@ where
     }
 }
 
-/// If a player index is not provided, an observer will automatically assign
-/// the lowest available number.
+/// Identifies a local player for events, context consumption, device prompts, and fixed commands.
 ///
-/// If you remove the `PlayerIndex` component from an entity, the entity will no longer emit `Messages`.
+/// Inlet assigns the lowest available index to an entity when an input map is
+/// added without one. Set an explicit index for stable player slots or to link
+/// an entity's menu and gameplay maps across multiple entities. Use
+/// [`SuppressInletEvents`] to silence an entity's messages while keeping its index.
 #[derive(Debug, Component, PartialEq, Eq, PartialOrd, Ord, Clone, Copy)]
 pub struct PlayerIndex(pub usize);
 
@@ -830,6 +1325,10 @@ impl DerefMut for PlayerIndex {
     }
 }
 
+/// An action message emitted when a configured button or axis event condition is met.
+///
+/// Read it with `MessageReader<InletEvent<Action>>`. Use the `player` field
+/// to route effects to the corresponding [`PlayerIndex`].
 #[derive(Message)]
 pub struct InletEvent<T> {
     /// The `PlayerIndex` of the player who triggered the event.
@@ -838,7 +1337,11 @@ pub struct InletEvent<T> {
     pub kind: T,
     /// The value of the input at the time of triggering the event.
     pub data: TriggerValue,
-    /// How long the input was active before triggering the event.
+    /// Elapsed input-clock time associated with the event.
+    ///
+    /// Button releases contain the completed hold duration. Other button events
+    /// report time since the last press or release. Axis events report time
+    /// since the most recent zero/nonzero transition of the axis or either vector component.
     pub duration: Duration,
 }
 
@@ -848,9 +1351,9 @@ pub struct InletEvent<T> {
 pub enum TriggerValue {
     /// Input was a button.
     Pressed(bool),
-    /// Input was a axis.
+    /// The action produced a scalar value.
     Value(f32),
-    /// Input was a dual axis.
+    /// The action produced a two-dimensional value.
     DualValue(Vec2),
 }
 

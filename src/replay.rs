@@ -6,7 +6,9 @@ use bevy::prelude::Component;
 
 use crate::TriggerValue;
 
-/// One input update. Omitted actions are released for this update.
+/// The semantic inputs and clock delta for one input update.
+///
+/// Omitted actions are sampled as neutral when this frame is played back.
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Clone, Debug)]
 pub struct InputFrame<K> {
@@ -27,7 +29,12 @@ impl<K> Default for InputScript<K> {
     }
 }
 
-/// Records the action values entering the action state machine once per update.
+/// Records the values that enter the action state machine once per input update.
+///
+/// Attach this component beside [`crate::InputBindings<K>`] on the recording
+/// entity. Recording starts immediately and accumulates frames in [`Self::script`].
+/// For example, take the script after a lap and use it to drive a ghost car
+/// from the same starting position.
 #[derive(Component, Debug)]
 pub struct InputRecorder<K> {
     pub script: InputScript<K>,
@@ -44,10 +51,12 @@ impl<K> Default for InputRecorder<K> {
 }
 
 impl<K> InputRecorder<K> {
+    /// Stops appending frames while retaining the script collected so far.
     pub fn pause(&mut self) {
         self.recording = false;
     }
 
+    /// Resumes appending to the current script.
     pub fn resume(&mut self) {
         self.recording = true;
     }
@@ -63,6 +72,7 @@ impl<K> InputRecorder<K> {
     }
 }
 
+/// How many times to play an input script.
 #[derive(Clone, Copy, Debug)]
 pub enum PlaybackRepeat {
     Once,
@@ -70,8 +80,12 @@ pub enum PlaybackRepeat {
     Loop,
 }
 
-/// Overrides a map with one recorded frame per update. The update after the
-/// final frame releases the replay's actions.
+/// Overrides a map with one recorded frame per input update.
+///
+/// Attach it beside [`crate::InputBindings<K>`] on a playback entity. The
+/// script's frame deltas drive Inlet's input clock, so holds, repeats, and
+/// combos use the recorded timing. The application controls world simulation.
+/// The update after the final frame releases the replay's actions.
 #[derive(Component, Debug)]
 pub struct InputPlayback<K> {
     script: InputScript<K>,

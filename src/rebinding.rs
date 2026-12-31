@@ -11,6 +11,12 @@ use crate::{
     devices::Devices,
 };
 
+/// An application-wide capture request for a rebinding screen.
+///
+/// Start one request with [`Self::begin`] or [`Self::begin_for`], then poll
+/// [`Self::take`] in later updates. Starting again replaces any pending
+/// request or result. Convert the result into the appropriate button or axis
+/// binding and update the target map in application code.
 #[derive(Default, Resource)]
 pub struct InputCapture {
     request: Option<CaptureRequest>,
@@ -26,6 +32,7 @@ struct CaptureRequest {
 impl InputCapture {
     /// Captures the next new press across physical devices.
     /// Inputs already held on the first sample are ignored until released.
+    /// An axis must exceed the absolute threshold to count as pressed.
     pub fn begin(&mut self, axis_threshold: f32) {
         self.start(None, axis_threshold);
     }
@@ -44,15 +51,18 @@ impl InputCapture {
         });
     }
 
+    /// Clears the request and any unread result.
     pub fn cancel(&mut self) {
         self.request = None;
         self.captured = None;
     }
 
+    /// Returns whether a capture request is still waiting for input.
     pub fn is_waiting(&self) -> bool {
         self.request.is_some()
     }
 
+    /// Removes and returns the captured input once it is available.
     pub fn take(&mut self) -> Option<BevyInputKind> {
         self.captured.take()
     }

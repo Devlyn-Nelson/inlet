@@ -18,9 +18,12 @@ use crate::{BevyAxisKind, BevyButtonKind, BevyInputKind, InputValue, axis::Mouse
 /// Physical gamepads available to an input map.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum GamepadSelection {
+    /// Every connected gamepad. Suitable for a single-player menu.
     #[default]
     All,
+    /// The gamepad component on one Bevy entity, for an assigned player.
     One(Entity),
+    /// Ignore gamepads, such as on a keyboard-only player.
     None,
 }
 
@@ -34,7 +37,12 @@ impl GamepadSelection {
     }
 }
 
-/// Devices available to all input maps on the entity.
+/// Devices available to every input map on this entity.
+///
+/// Maps use [`Self::default`] when this component is absent. Set one on each
+/// local co-op player to give each map a specific controller or keyboard.
+/// These permissions also apply to [`crate::InputCapture::begin_for`] and
+/// per-player [`crate::LastInputDevice`] tracking.
 #[derive(Clone, Copy, Component, Debug)]
 pub struct InputSource {
     pub keyboard_mouse: bool,
@@ -224,6 +232,9 @@ fn average(values: impl Iterator<Item = f32>) -> f32 {
 }
 
 /// Opts a player entity into assigning available gamepads by ascending player index.
+///
+/// An assigned controller stays with the slot while connected. On disconnect
+/// Inlet emits [`InletDeviceLost`] and can assign another available controller.
 #[derive(Component, Debug, Default)]
 #[require(InputSource = InputSource { gamepads: GamepadSelection::None, ..InputSource::default() })]
 pub struct AutoAssignGamepad;

@@ -1,4 +1,9 @@
-//! Button Like related types.
+//! Digital controls, analog thresholds, chords, and timed action events.
+//!
+//! Bind a physical key, gamepad button, or mouse button directly, or use
+//! [`BevyAxisButton`] to turn an analog control into a digital press. Group
+//! inputs with [`ButtonChord`] for simultaneous presses or with
+//! [`ButtonCombo`] for a sequence of fresh presses.
 use std::time::Duration;
 
 use bevy::{
@@ -723,7 +728,7 @@ impl ActionBinding {
         &self.state
     }
 
-    /// Returns elapsed [`Duration`] since the last time the fist pressed or first released.
+    /// Returns the elapsed duration since the last press or release edge.
     pub fn last_transition(&self) -> Duration {
         self.state.last_transition()
     }
@@ -796,6 +801,10 @@ impl ActionBinding {
     pub fn mock_clear(&mut self) {
         self.mocked = false;
     }
+    /// Extends a short press to at least this duration on the input clock.
+    ///
+    /// A longer physical hold continues until released. This is useful when a
+    /// gameplay action needs a minimum active window for quick taps.
     pub fn with_auto_hold(mut self, hold_for: Duration) -> Self {
         self.auto_hold = Some(hold_for);
         self
@@ -862,7 +871,7 @@ impl From<ButtonCombo> for ActionBinding {
     }
 }
 
-/// Conditionals for a [`ActionBinding`] to emit a [`Message`](bevy::prelude::Message).
+/// Determines when an [`ActionBinding`] emits an [`crate::InletEvent`] message.
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Clone, Debug, Reflect)]
 pub enum ButtonEventBinding {
@@ -870,21 +879,21 @@ pub enum ButtonEventBinding {
     WhenPressed,
     /// Each update while the button is down, including the initial press.
     WhilePressed,
-    /// When the state is `Pressed` for a duration.
+    /// Once per hold when the duration is reached. Use [`Self::when_pressed_for`] to construct it.
     WhenPressedFor(Duration, #[cfg_attr(feature = "serde", serde(skip))] bool),
-    /// While the state is `Pressed` for a duration.
+    /// Every update after the hold duration has been reached.
     WhilePressedFor(Duration),
-    /// While the state is `Pressed` for a duration between `start` sand `stop`.
+    /// Every update with a hold duration in `start..end`.
     PressedRange { start: Duration, end: Duration },
     /// Emits the current hold duration each update after the initial press.
     CapturePressDuration,
-    /// When the state transitions to `JustReleased`.
+    /// On the release edge, with the completed hold duration in the message.
     WhenReleased,
-    /// While the state is `Released`.
+    /// Every released update, including the release edge.
     WhileReleased,
     /// Emits on press, then at most once per update after the delay and at the given interval.
     RepeatAfter { delay: Duration, rate: Duration },
-    /// Never send messages
+    /// Resolve the action for polling without emitting messages.
     None,
 }
 
