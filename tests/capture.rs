@@ -302,3 +302,112 @@ fn an_axis_request_rearms_after_releasing_a_trigger_that_was_already_down() {
         })
     );
 }
+
+fn keys(app: &mut App, changes: &[(KeyCode, bool)]) {
+    for (key, down) in changes {
+        let mut keys = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
+        if *down {
+            keys.press(*key);
+        } else {
+            keys.release(*key);
+        }
+    }
+    app.update();
+}
+
+fn begin_chord(app: &mut App) {
+    app.world_mut()
+        .resource_mut::<InputCapture>()
+        .begin_with(CaptureOptions {
+            form: CaptureForm::Button,
+            chords: true,
+            cancel: vec![KeyCode::Escape.into()],
+            axis_threshold: 0.55,
+            ..CaptureOptions::default()
+        });
+    app.update();
+}
+
+#[test]
+fn a_chord_is_captured_when_one_of_its_buttons_is_released() {
+    use KeyCode::*;
+    let mut app = app();
+    // Enter started the request and is let go of during it.
+    keys(&mut app, &[(Enter, true)]);
+    begin_chord(&mut app);
+    keys(&mut app, &[(ControlLeft, true)]);
+    keys(&mut app, &[(Enter, false), (KeyK, true)]);
+    app.update();
+    assert_eq!(taken(&mut app), None);
+    keys(&mut app, &[(KeyK, false)]);
+    let Some(CaptureResult::Captured {
+        binding: CapturedBinding::Chord(chord),
+        ..
+    }) = taken(&mut app)
+    else {
+        panic!("no chord");
+    };
+    assert_eq!(chord.bindings(), [ControlLeft.into(), KeyK.into()]);
+
+    // One button alone is not a chord.
+    keys(&mut app, &[(ControlLeft, false)]);
+    begin_chord(&mut app);
+    keys(&mut app, &[(KeyJ, true)]);
+    assert_eq!(taken(&mut app), None);
+    keys(&mut app, &[(KeyJ, false)]);
+    assert_eq!(
+        taken(&mut app),
+        Some(CaptureResult::Captured {
+            binding: CapturedBinding::Button(KeyJ.into()),
+            gamepad: None,
+        })
+    );
+
+    begin_chord(&mut app);
+    keys(&mut app, &[(KeyJ, true)]);
+    keys(&mut app, &[(Escape, true)]);
+    assert!(matches!(
+        taken(&mut app),
+        Some(CaptureResult::Cancelled { .. })
+    ));
+}
+
+#[test]
+fn a_chord_can_have_a_trigger_a_stick_or_the_wheel() {
+    let mut app = app();
+    let pad = app.world_mut().spawn(Gamepad::default()).id();
+    let chord = |app: &mut App| match taken(app) {
+        Some(CaptureResult::Captured {
+            binding: CapturedBinding::Chord(chord),
+            ..
+        }) => chord.bindings().to_vec(),
+        other => panic!("{other:?}"),
+    };
+    begin_chord(&mut app);
+    for value in [0.4, 0.6, 0.8, 1.0] {
+        trigger(&mut app, pad, value);
+    }
+    // It leans to the side as well, which is not a third input.
+    axis(&mut app, pad, GamepadAxis::RightStickY, 0.9);
+    axis(&mut app, pad, GamepadAxis::RightStickX, 0.7);
+    assert_eq!(taken(&mut app), None);
+    axis(&mut app, pad, GamepadAxis::RightStickY, 0.0);
+    let up = BevyAxisButton::stick_as_dpad(GamepadAxis::RightStickY, StickDirection::Positive);
+    assert_eq!(
+        chord(&mut app),
+        [GamepadButton::LeftTrigger2.into(), up.into()]
+    );
+
+    begin_chord(&mut app);
+    keys(&mut app, &[(KeyCode::ControlLeft, true)]);
+    app.world_mut().write_message(MouseWheel {
+        unit: MouseScrollUnit::Line,
+        x: 0.0,
+        y: 1.0,
+        window: Entity::PLACEHOLDER,
+        phase: TouchPhase::Moved,
+    });
+    app.update();
+    let wheel = BevyAxisButton::new(MouseAxis::ScrollY, AxisPress::Threshold(0.55));
+    assert_eq!(chord(&mut app), [KeyCode::ControlLeft.into(), wheel.into()]);
+}

@@ -10,7 +10,7 @@ use crate::{
     BevyAxisKind, BevyButtonKind, BevyInputKind, InputDeviceKind, InputSource, TouchAxis,
     VirtualInput,
     axis::MouseAxis,
-    button::{AxisPress, BevyAxisButton, ButtonBindingKind, StickDirection},
+    button::{AxisPress, BevyAxisButton, ButtonBindingKind, ButtonChord, StickDirection},
     devices::Devices,
 };
 
@@ -31,6 +31,10 @@ pub struct CaptureOptions {
     /// Select digital buttons, axes, or either. A button request ignores mouse and touch
     /// motion, but accepts the scroll wheel.
     pub form: CaptureForm,
+    /// Collect buttons that are held together. The request ends when one of them is released, or
+    /// with a turn of the wheel, and gives a [`CapturedBinding::Chord`] for more than one. Not
+    /// for axis requests.
+    pub chords: bool,
     /// Minimum movement from an axis's initial sample. Relative inputs use zero.
     pub axis_threshold: f32,
     /// Cancel buttons are checked before candidates and ignore the device and form filters.
@@ -43,6 +47,7 @@ impl Default for CaptureOptions {
         Self {
             device: None,
             form: CaptureForm::Either,
+            chords: false,
             axis_threshold: 0.5,
             cancel: Vec::new(),
         }
@@ -53,13 +58,17 @@ impl Default for CaptureOptions {
 #[derive(Clone, Debug, PartialEq)]
 pub enum CapturedBinding {
     Button(ButtonBindingKind),
+    /// Buttons that were held together, in the order in which they were pressed.
+    Chord(ButtonChord),
     Axis(BevyAxisKind),
 }
 
 impl CapturedBinding {
-    /// Returns the physical input used for labels, without any button predicate.
+    /// Returns the physical input used for labels, without any button predicate. For a chord
+    /// it is the first; use [`ButtonChord::input_kinds`] for all of them.
     pub fn input_kind(&self) -> BevyInputKind {
         match self {
+            Self::Chord(chord) => chord.bindings()[0].kind(),
             Self::Button(button) => button.kind(),
             Self::Axis(axis) => (*axis).into(),
         }
@@ -97,6 +106,8 @@ struct CaptureRequest {
     initialized: bool,
     buttons: HashSet<(Option<Entity>, BevyButtonKind)>,
     axes: HashMap<(Option<Entity>, BevyAxisKind), AxisBaseline>,
+    /// What is held of a chord so far.
+    chord: Vec<(Option<Entity>, ButtonBindingKind)>,
 }
 
 struct AxisBaseline {
@@ -143,6 +154,7 @@ impl InputCapture {
             initialized: false,
             buttons: HashSet::default(),
             axes: HashMap::default(),
+            chord: Vec::new(),
         });
     }
 
@@ -192,7 +204,67 @@ fn is_stick(axis: BevyAxisKind) -> bool {
     )
 }
 
+/// Which stick an axis belongs to: `true` for the left one.
+fn left_stick(axis: BevyAxisKind) -> bool {
+    matches!(
+        axis,
+        BevyAxisKind::GamepadAxis(GamepadAxis::LeftStickX | GamepadAxis::LeftStickY)
+    )
+}
+
 impl CaptureRequest {
+    /// Adds an input to the chord. The second axis of a stick that leans at an angle is not another one.
+    fn add_to_chord(&mut self, pad: Option<Entity>, button: ButtonBindingKind) {
+        let known = self.chord.iter().any(|(other_pad, other)| {
+            let same_stick = match (other.kind(), button.kind()) {
+                (BevyInputKind::Axis(a), BevyInputKind::Axis(b)) => {
+                    is_stick(a) && is_stick(b) && left_stick(a) == left_stick(b)
+                }
+                _ => false,
+            };
+            *other_pad == pad && (same_stick || *other == button)
+        });
+        if !known {
+            self.chord.push((pad, button));
+        }
+    }
+
+    /// The chord once it is complete: something of it was let go of, or it has the wheel, which
+    /// cannot be held.
+    fn finish_chord(
+        &mut self,
+        buttons: &HashSet<(Option<Entity>, BevyButtonKind)>,
+        axes: &[(Option<Entity>, BevyAxisKind, f32)],
+    ) -> Option<CaptureResult> {
+        let held = |(pad, button): &(Option<Entity>, ButtonBindingKind)| match button {
+            ButtonBindingKind::Standard(button) => buttons.contains(&(*pad, button.clone())),
+            ButtonBindingKind::Axis(axis) => {
+                !matches!(axis.axis(), BevyAxisKind::MouseAxis(_))
+                    && axes.iter().any(|(other, kind, value)| {
+                        let leans = match axis.press_rule() {
+                            AxisPress::Stick(StickDirection::Positive) => *value > 0.3,
+                            AxisPress::Stick(StickDirection::Negative) => *value < -0.3,
+                            AxisPress::Threshold(at) => *value >= at,
+                            AxisPress::AtMost(at) => *value <= at,
+                            _ => false,
+                        };
+                        other == pad && *kind == axis.axis() && leans
+                    })
+            }
+        };
+        if self.chord.iter().all(held) {
+            return None;
+        }
+        let gamepad = self.chord.iter().find_map(|(pad, _)| *pad);
+        let mut buttons: Vec<_> = self.chord.drain(..).map(|(_, button)| button).collect();
+        let binding = if buttons.len() == 1 {
+            CapturedBinding::Button(buttons.remove(0))
+        } else {
+            CapturedBinding::Chord(ButtonChord::new(buttons))
+        };
+        Some(CaptureResult::Captured { binding, gamepad })
+    }
+
     fn capture_axis(&mut self, sample: AxisSample) -> Option<CapturedBinding> {
         let AxisSample {
             gamepad,
@@ -405,6 +477,12 @@ pub(crate) fn capture_input(
         }
     }
 
+    let chords = request.options.chords && request.options.form != CaptureForm::Axis;
+    let axis_values: Vec<_> = axes
+        .iter()
+        .filter(|_| chords)
+        .map(|sample| (sample.gamepad, sample.axis, sample.value))
+        .collect();
     let new_buttons = buttons.difference(&request.buttons);
     let button_rank = |(pad, button): &(Option<Entity>, BevyButtonKind)| {
         (BevyInputKind::from(button.clone()).to_string(), *pad)
@@ -422,7 +500,22 @@ pub(crate) fn capture_input(
                 })
         })
         .flatten();
-    let digital = if request.initialized && request.options.form != CaptureForm::Axis {
+    let mut added: Vec<(Option<Entity>, BevyButtonKind)> = Vec::new();
+    let digital = if chords {
+        if request.initialized {
+            added.extend(
+                new_buttons
+                    .filter(|(_, button)| {
+                        request.options.device.is_none_or(|device| {
+                            BevyInputKind::from(button.clone()).device_kind() == device
+                        })
+                    })
+                    .cloned(),
+            );
+            added.sort_by_key(button_rank);
+        }
+        None
+    } else if request.initialized && request.options.form != CaptureForm::Axis {
         new_buttons
             .filter(|(_, button)| {
                 request.options.device.is_none_or(|device| {
@@ -438,18 +531,41 @@ pub(crate) fn capture_input(
         None
     };
     request.buttons = buttons;
+    for (pad, button) in added {
+        request.add_to_chord(pad, button.into());
+    }
 
-    let analog = axes
+    let analog: Vec<_> = axes
         .into_iter()
         .filter_map(|sample| {
             let pad = sample.gamepad;
             request.capture_axis(sample).map(|binding| (binding, pad))
         })
+        .collect();
+    let mut chord = None;
+    if chords {
+        for (binding, pad) in &analog {
+            if let CapturedBinding::Button(button) = binding {
+                request.add_to_chord(*pad, button.clone());
+            }
+        }
+        if !request.chord.is_empty() {
+            let buttons = std::mem::take(&mut request.buttons);
+            chord = request.finish_chord(&buttons, &axis_values);
+            request.buttons = buttons;
+        }
+    }
+    let collecting = chords && !request.chord.is_empty();
+    let analog = analog
+        .into_iter()
+        .filter(|(binding, _)| {
+            !collecting && !(chords && matches!(binding, CapturedBinding::Button(_)))
+        })
         .min_by_key(|(binding, pad)| (binding.input_kind().to_string(), *pad))
         .map(|(binding, gamepad)| CaptureResult::Captured { binding, gamepad });
     request.initialized = true;
 
-    if let Some(result) = cancelled.or(digital).or(analog) {
+    if let Some(result) = cancelled.or(digital).or(chord).or(analog) {
         capture.result = Some(result);
         capture.request = None;
     }

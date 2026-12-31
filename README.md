@@ -188,8 +188,10 @@ Use `ClashSettings` to choose how overlapping bindings compete.
 | `BufferAll(delay)` | Buffers all inputs. |
 | `Disabled` | Lets overlapping button bindings activate together. |
 
-`None` as a buffer delay means one update. A tap released before the
-buffer expires is discarded. Turn on chord regression to let a shorter
+The strategies look at all active maps of a player, so a shorter chord
+also waits for a longer one of another action type. The mouse and its
+wheel never wait, since they are not held. `None` as a buffer delay means
+one update. A tap released before the buffer expires is discarded. Turn on chord regression to let a shorter
 binding regain a still-held key after a longer chord releases. Use
 `DefaultClashSettings` as a resource, or add a `ClashSettings`
 component to override it on an entity.
@@ -301,6 +303,44 @@ remove that component to resume. Use `InletSystems::<Action>::map()`
 with `run_if` to gate one action enum across entities. Both paths
 clear state and require held buttons to release on resume.
 
+#### Swap ways to play, and share buttons
+
+Use `push_with` for contexts that replace each other or lie over another
+during play. The priority says what lower layers still get:
+
+| `ContextPriority` | Lower layers |
+| --- | --- |
+| `Shared` (default) | See the same inputs. Overlapping bindings of both layers act. |
+| `OverwriteExact` | Lose a button while a binding of this layer uses it. |
+| `OverwriteSimilar` | The same, and their chords are off that are part of a longer chord of this layer. |
+| `Consume` | Lose every input that this layer binds. Use it for menus. |
+
+With LB + X + Up on an `OverwriteSimilar` layer, LB + X below never acts on
+the way to it. Single buttons below still do. `carry_held` lets a button that
+is held already count when the context starts, so a player who holds Space
+while falling into water swims up without pressing it again. Leave it off
+when a menu closes.
+
+A chord wins over shorter bindings on its buttons in every map of the
+player, also between action types and layers. LB + X for a flashlight
+doesn't also fire the weapon that is on X, and what is still held of the
+chord does nothing until it is released. A `Consume` layer, like
+`push(context, true)`, takes its inputs from lower chords as well.
+
+```rust
+use inlet::{ActiveContexts, ContextOptions, ContextPriority, InputContext};
+
+const WALKING: InputContext = InputContext("walking");
+const SWIMMING: InputContext = InputContext("swimming");
+
+fn enter_water(contexts: &mut ActiveContexts) {
+    contexts.push_with(SWIMMING, ContextOptions {
+        priority: ContextPriority::OverwriteExact,
+        carry_held: true,
+    });
+}
+```
+
 #### Chat and console text
 
 When the player opens chat, push an exclusive context in `Update` or
@@ -374,6 +414,11 @@ matching guard wins, so LB + RB can select a third mode. The axis moves
 to the guarded binding on press and returns on release, even if it's
 already deflected. Use `wait_until_centered` on the guarded binding to
 require neutral before the previous binding resumes.
+
+A pair of buttons can be guarded too, which makes chords of its ends:
+`AxisBinding::buttons_optional(Some(x), None).while_held(lb)` is +1 for
+LB + X. Like any chord it hides what X does alone, in every map of the
+player.
 
 Use `ActionBinding::mode_switch` when the HUD or camera should respond
 to the guard itself, even at a standstill. The mode switch reports
@@ -531,6 +576,11 @@ fn apply_jump_capture(capture: &mut InputCapture, bindings: &mut InputBindings<&
     }
 }
 ```
+
+Set `chords` to let the player bind buttons that are held together. The
+request then ends when one of them is released, and returns
+`CapturedBinding::Chord` for more than one button. A turn of the wheel
+ends it at once, for bindings such as Ctrl + wheel.
 
 For a simple prompt that accepts anything, `begin` and `begin_for`
 start unfiltered requests, and `take` returns the physical input kind.

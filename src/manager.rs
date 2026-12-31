@@ -8,7 +8,7 @@ use bevy::{
 
 use crate::{
     BevyInputKind, ClashSettings, ClashStrategy, InputBinding, InputValue,
-    button::ButtonBindingKind,
+    button::ButtonBindingKind, context::Taken,
 };
 
 /// Current state of an input.
@@ -84,6 +84,8 @@ struct InputState {
     consumed: bool,
     captured_axis: bool,
     can_clash: bool,
+    /// A chord in another map of the player has this input.
+    chord_elsewhere: bool,
     previous: InputValue,
     stick_positive: bool,
     stick_negative: bool,
@@ -389,6 +391,10 @@ impl<K: Send + Sync + 'static> InputHandler<K> {
         }
         let mut repoll = if pressed { Outy::Show } else { Outy::Hide };
         let chord_length = clashable.len();
+        // The mouse and its wheel are never held, so what waits for them would lose them.
+        let momentary = clashable
+            .iter()
+            .any(|kind| matches!(kind, BevyInputKind::Axis(crate::BevyAxisKind::MouseAxis(_))));
         for c in clashable.iter() {
             // UNWRAP the first for loop pass should insure that all clashables are in the map.
             let state = self.clashables.get_mut(c).unwrap();
@@ -396,7 +402,14 @@ impl<K: Send + Sync + 'static> InputHandler<K> {
                 match &mut state.kind {
                     InputStateKind::Inactive => match clash_settings.clash_strategy() {
                         ClashStrategy::Unbuffered => Some(InputStateKind::clashing(chord_length)),
-                        ClashStrategy::BufferClashing(_) if !state.can_clash => {
+                        ClashStrategy::BufferAll(_) | ClashStrategy::BufferClashing(_)
+                            if momentary =>
+                        {
+                            Some(InputStateKind::active(chord_length))
+                        }
+                        ClashStrategy::BufferClashing(_)
+                            if !state.can_clash && !state.chord_elsewhere =>
+                        {
                             Some(InputStateKind::active(chord_length))
                         }
                         ClashStrategy::BufferAll(_) | ClashStrategy::BufferClashing(_) => {
@@ -410,6 +423,11 @@ impl<K: Send + Sync + 'static> InputHandler<K> {
                         } else {
                             None
                         }
+                    }
+                    InputStateKind::Buffered { chord_len, .. }
+                        if momentary && chord_length >= *chord_len =>
+                    {
+                        Some(InputStateKind::active(chord_length))
                     }
                     InputStateKind::Buffered {
                         start,
@@ -433,7 +451,11 @@ impl<K: Send + Sync + 'static> InputHandler<K> {
                         if chord_length > *chord_len {
                             Some(InputStateKind::Active {
                                 chord_len: chord_length,
-                                last_chord_len: *last_chord_len,
+                                last_chord_len: if momentary {
+                                    chord_length
+                                } else {
+                                    *last_chord_len
+                                },
                             })
                         } else {
                             None
@@ -558,6 +580,61 @@ impl<K: Send + Sync + 'static> InputHandler<K> {
         last_routes
     }
 
+    /// Marks the inputs that a chord in another map of the player has.
+    pub(crate) fn expect_chords(&mut self, kinds: impl Iterator<Item = BevyInputKind>) {
+        for state in self.clashables.values_mut() {
+            state.chord_elsewhere = false;
+        }
+        for kind in kinds {
+            if let Some(state) = self.clashables.get_mut(&kind) {
+                state.chord_elsewhere = true;
+            }
+        }
+    }
+
+    /// Hides these inputs from shorter bindings, as a chord of this map would. It is held in
+    /// another map of the player. A strategy that waits still does, since a longer chord may follow.
+    pub(crate) fn yield_to_chord(&mut self, chord: &[BevyInputKind], strategy: ClashStrategy) {
+        let waits = matches!(
+            strategy,
+            ClashStrategy::BufferClashing(_) | ClashStrategy::BufferAll(_)
+        );
+        for kind in chord {
+            let Some(state) = self.clashables.get_mut(kind) else {
+                continue;
+            };
+            state.frame = self.frame;
+            match &mut state.kind {
+                InputStateKind::Active { chord_len, .. }
+                | InputStateKind::Buffered { chord_len, .. } => {
+                    *chord_len = (*chord_len).max(chord.len());
+                }
+                InputStateKind::Clashing(len) if *len >= chord.len() => {}
+                kind if waits => *kind = InputStateKind::buffered(chord.len(), self.now),
+                kind => *kind = InputStateKind::active(chord.len()),
+            }
+        }
+    }
+
+    /// Whether a longer chord than `len` uses one of these inputs in this frame.
+    pub(crate) fn outranked(
+        &self,
+        mut kinds: impl Iterator<Item = BevyInputKind>,
+        len: usize,
+    ) -> bool {
+        kinds.any(|kind| {
+            self.clashables.get(&kind).is_some_and(|state| {
+                state.frame == self.frame
+                    && matches!(
+                        state.kind,
+                        InputStateKind::Active { chord_len, .. }
+                        | InputStateKind::Buffered { chord_len, .. }
+                        | InputStateKind::Clashing(chord_len) if chord_len > len
+                    )
+            })
+        })
+    }
+
     pub(crate) fn raw(&self, kind: BevyInputKind) -> InputValue {
         self.clashables
             .get(&kind)
@@ -625,13 +702,14 @@ impl<K: Send + Sync + 'static> InputHandler<K> {
     pub(crate) fn update(
         &mut self,
         block_held: bool,
-        mut read: impl FnMut(BevyInputKind) -> (InputValue, bool),
+        mut read: impl FnMut(BevyInputKind) -> (InputValue, Taken),
     ) {
         self.newly_pressed.clear();
         for (kind, state) in &mut self.clashables {
-            let (raw, consumed) = read(kind.clone());
-            state.captured_axis =
-                raw.get_value().abs() > 0.3 && (state.captured_axis || block_held || consumed);
+            let (raw, taken) = read(kind.clone());
+            let consumed = taken != Taken::No;
+            let block = block_held || taken == Taken::UntilReleased;
+            state.captured_axis = raw.get_value().abs() > 0.3 && (state.captured_axis || block);
             if !raw.is_button() && raw.is_pressed() && !consumed && (block_held || state.consumed) {
                 state.kind = InputStateKind::active(1);
             }
@@ -649,7 +727,7 @@ impl<K: Send + Sync + 'static> InputHandler<K> {
                     Some(crate::button::StickDirection::Negative) => state.stick_negative,
                     None => gate.button.apply(raw),
                 };
-                gate.blocked = pressed && (gate.blocked || consumed || block_held);
+                gate.blocked = pressed && (gate.blocked || block);
             }
             if state.value.is_pressed()
                 && !state.previous.is_pressed()

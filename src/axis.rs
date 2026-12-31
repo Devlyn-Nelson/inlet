@@ -358,9 +358,16 @@ impl AxisBinding {
     }
 
     /// Routes the axis to this binding while every button in the chord is held.
+    ///
+    /// With [`AxisBindingKind::Buttons`] this makes a chord of an end of the axis: `X` while LB
+    /// is held is LB + X, and hides shorter bindings on both like any other chord.
     pub fn while_held(mut self, chord: ButtonChord) -> Self {
         self.guard = Some(chord);
         self
+    }
+    /// The buttons that must be held for this axis, as set by [`Self::while_held`].
+    pub fn guard(&self) -> Option<&ButtonChord> {
+        self.guard.as_ref()
     }
 
     /// Waits for neutral after the map is enabled or a higher context stops

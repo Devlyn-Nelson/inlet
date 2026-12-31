@@ -1,10 +1,10 @@
-use std::time::Duration;
+use std::{any::TypeId, time::Duration};
 
 use bevy::{
     ecs::{query::Without, system::SystemParam},
     math::Vec2,
     platform::collections::{HashMap, HashSet},
-    prelude::{Local, MessageWriter, Query, Res},
+    prelude::{Entity, Local, MessageWriter, Query, Res},
     time::{Real, Time},
 };
 
@@ -16,7 +16,7 @@ use crate::{
     action_combo::ActionSample,
     axis::{AxisAggregation, AxisBinding, AxisBindingKind},
     button::{ButtonBinding, ButtonCombo},
-    context::ContextClaims,
+    context::{ContextClaims, Taken},
     devices::Devices,
     manager::{DisableInputManager, InputHandler},
     plugins::InputKey,
@@ -67,6 +67,7 @@ type ManagedMaps<'w, 's, K> = Query<
     'w,
     's,
     (
+        Entity,
         &'static mut InputBindings<K>,
         &'static mut InputHandler<K>,
         Option<&'static ClashSettings>,
@@ -111,6 +112,7 @@ pub(crate) fn system_gather_button_inputs<K: InputKey + Send + Sync + 'static>(
         .unwrap_or_default();
 
     for (
+        entity,
         mut map,
         mut handler,
         clash,
@@ -124,7 +126,7 @@ pub(crate) fn system_gather_button_inputs<K: InputKey + Send + Sync + 'static>(
     ) in &mut inputs.maps
     {
         let source = source.copied().unwrap_or_default();
-        let Some((rank, _)) =
+        let Some(layer) =
             inputs
                 .contexts
                 .layer(map.context, &inputs.devices, source, virtual_input)
@@ -148,8 +150,8 @@ pub(crate) fn system_gather_button_inputs<K: InputKey + Send + Sync + 'static>(
         let now = handler.update_clock(real_now, real_delta, delta);
         let exclusive =
             map.mock_mode == MockMode::Exclusive || replay_frame.is_some() || release_replay;
-        let block_held =
-            handler.block_on_resume || handler.context != map.context || handler.was_exclusive;
+        let started = handler.block_on_resume || handler.context != map.context;
+        let block_held = handler.was_exclusive || started && !layer.carry_held;
         handler.was_exclusive = exclusive;
         handler.block_on_resume = false;
         handler.context = map.context;
@@ -167,10 +169,27 @@ pub(crate) fn system_gather_button_inputs<K: InputKey + Send + Sync + 'static>(
         }
         handler.tick(clash, now);
         handler.update(block_held, |kind| {
-            let consumed = exclusive
-                || player.is_some_and(|index| inputs.claims.is_consumed(**index, rank, &kind));
-            (inputs.devices.read(kind, source, virtual_input), consumed)
+            let taken = match player {
+                _ if exclusive => Taken::UntilReleased,
+                Some(index) => inputs.claims.taken(**index, layer.rank, &kind),
+                None => Taken::No,
+            };
+            (inputs.devices.read(kind, source, virtual_input), taken)
         });
+        if let Some(index) = player
+            && !clash.clash_strategy().is_disabled()
+        {
+            let own = (entity, TypeId::of::<K>());
+            if matches!(
+                clash.clash_strategy(),
+                crate::ClashStrategy::BufferClashing(_)
+            ) {
+                handler.expect_chords(inputs.claims.expected_besides(**index, own));
+            }
+            for chord in inputs.claims.chords_besides(**index, own) {
+                handler.yield_to_chord(chord, clash.clash_strategy());
+            }
+        }
 
         let bindings = &mut *map;
         bindings.sampled = true;
@@ -184,7 +203,20 @@ pub(crate) fn system_gather_button_inputs<K: InputKey + Send + Sync + 'static>(
                 .resize_with(map.bindings.len(), PendingBinding::default);
         }
         if !exclusive {
-            gather_samples(&mut map, &mut handler, clash, combo, now, &mut scratch);
+            let above = Above {
+                claims: &inputs.claims,
+                player: player.map(|index| **index),
+                rank: layer.rank,
+            };
+            gather_samples(
+                &mut map,
+                &mut handler,
+                clash,
+                combo,
+                now,
+                above,
+                &mut scratch,
+            );
         }
 
         let replay_values: HashMap<&K, TriggerValue> = replay_frame
@@ -355,21 +387,60 @@ impl PendingBinding {
     }
 }
 
+/// The layers over that of a map.
+#[derive(Clone, Copy)]
+struct Above<'a> {
+    claims: &'a ContextClaims,
+    player: Option<usize>,
+    rank: usize,
+}
+
+impl Above<'_> {
+    /// Whether one of them turns off this chord.
+    fn hides<'b>(
+        &self,
+        chord: impl Iterator<Item = &'b crate::button::ButtonBindingKind> + Clone,
+    ) -> bool {
+        self.player
+            .is_some_and(|player| self.claims.hides(player, self.rank, chord))
+    }
+
+    /// Whether they turn off an end of this axis.
+    fn hides_end(&self, axis: &AxisBinding, end: &crate::button::ButtonBindingKind) -> bool {
+        axis.guard
+            .as_ref()
+            .is_some_and(|guard| self.hides(guard.bindings().iter().chain([end])))
+    }
+
+    /// Whether they turn off all ends of this axis.
+    fn hides_axis(&self, axis: &AxisBinding) -> bool {
+        match axis.kind() {
+            AxisBindingKind::Buttons { plus, minus } => [plus, minus]
+                .into_iter()
+                .flatten()
+                .all(|end| self.hides_end(axis, end)),
+            AxisBindingKind::Single(_) => false,
+        }
+    }
+}
+
 fn gather_samples<K: InputKey + Send + Sync + 'static>(
     map: &mut InputBindings<K>,
     handler: &mut InputHandler<K>,
     clash: &ClashSettings,
     combo: &ComboSettings,
     now: Duration,
+    above: Above,
     scratch: &mut GatherScratch,
 ) {
-    let routes = AxisRoutes::resolve(map, handler, clash);
+    let routes = AxisRoutes::resolve(map, handler, clash, above);
     let immediate_axes = handler.update_routes(routes.priority.keys().cloned());
     let mut gather = AxisGather {
         handler,
         routes: &routes,
         clash,
         immediate: &immediate_axes,
+        above,
     };
     scratch.order.clear();
     scratch
@@ -391,7 +462,10 @@ fn gather_samples<K: InputKey + Send + Sync + 'static>(
                         .is_some_and(|chord| gather.handler.chord_held(chord));
                 for (index, button) in binding.bindings.iter_mut().enumerate() {
                     let inputs = match button {
-                        ButtonBinding::Chord(chord) if gather.handler.chord_held(chord) => {
+                        ButtonBinding::Chord(chord)
+                            if gather.handler.chord_held(chord)
+                                && !above.hides(chord.bindings().iter()) =>
+                        {
                             chord.kinds()
                         }
                         ButtonBinding::Single(button) if gather.handler.button_pressed(button) => {
@@ -448,6 +522,7 @@ impl AxisRoutes {
         map: &InputBindings<K>,
         handler: &mut InputHandler<K>,
         clash: &ClashSettings,
+        above: Above,
     ) -> Self {
         let groups = || {
             map.bindings
@@ -484,7 +559,8 @@ impl AxisRoutes {
                                 .kinds()
                                 .iter()
                                 .any(|kind| guard.kinds().contains(kind))
-                            && handler.chord_held(chord) =>
+                            && handler.chord_held(chord)
+                            && !above.hides(chord.bindings().iter()) =>
                     {
                         Some(chord.len())
                     }
@@ -507,6 +583,7 @@ impl AxisRoutes {
                     .guard
                     .as_ref()
                     .filter(|guard| handler.chord_held(guard) && button_clash_priority(guard) == 0)
+                    .filter(|_| !above.hides_axis(binding))
                 else {
                     continue;
                 };
@@ -584,6 +661,7 @@ struct AxisGather<'a, K: Send + Sync + 'static> {
     routes: &'a AxisRoutes,
     clash: &'a ClashSettings,
     immediate: &'a HashSet<BevyInputKind>,
+    above: Above<'a>,
 }
 
 impl<K: Send + Sync + 'static> AxisGather<'_, K> {
@@ -597,22 +675,39 @@ impl<K: Send + Sync + 'static> AxisGather<'_, K> {
             if !self.routes.allows(binding, self.handler) {
                 continue;
             }
+            // A guarded axis is read past the clashes, so a longer chord has to be looked for.
+            if let (Some(guard), AxisBindingKind::Buttons { .. }) = (&binding.guard, binding.kind())
+                && !self.clash.clash_strategy().is_disabled()
+                && self
+                    .handler
+                    .outranked(binding.input_kinds().into_iter(), guard.len() + 1)
+            {
+                continue;
+            }
             let raw = binding.guard.is_some()
                 || binding
                     .axis_kinds()
                     .any(|kind| self.immediate.contains(&kind));
             let value = if raw {
-                read_axis(binding, self.handler, |handler, kind, buttons| {
-                    Some(if buttons {
-                        true.into()
-                    } else {
-                        handler.raw(kind)
-                    })
-                })
+                read_axis(
+                    binding,
+                    self.handler,
+                    self.above,
+                    |handler, kind, buttons| {
+                        Some(if buttons {
+                            true.into()
+                        } else {
+                            handler.raw(kind)
+                        })
+                    },
+                )
             } else {
-                read_axis(binding, self.handler, |handler, kind, buttons| {
-                    handler.poll(&[kind], self.clash, buttons)
-                })
+                read_axis(
+                    binding,
+                    self.handler,
+                    self.above,
+                    |handler, kind, buttons| handler.poll(&[kind], self.clash, buttons),
+                )
             };
             if let Some(value) = value {
                 samples.push(binding.apply(value), index + 1);
@@ -626,6 +721,7 @@ impl<K: Send + Sync + 'static> AxisGather<'_, K> {
 fn read_axis<K: Send + Sync + 'static>(
     axis: &AxisBinding,
     handler: &mut InputHandler<K>,
+    above: Above,
     mut read: impl FnMut(&mut InputHandler<K>, BevyInputKind, bool) -> Option<crate::InputValue>,
 ) -> Option<f32> {
     match axis.kind() {
@@ -637,7 +733,7 @@ fn read_axis<K: Send + Sync + 'static>(
             let mut button = |binding: &Option<crate::button::ButtonBindingKind>| {
                 if let Some(binding) = binding
                     .as_ref()
-                    .filter(|binding| handler.button_pressed(binding))
+                    .filter(|end| handler.button_pressed(end) && !above.hides_end(axis, end))
                 {
                     read(handler, binding.kind(), true)
                         .map(|value| pressed_to_value(value.is_pressed()))

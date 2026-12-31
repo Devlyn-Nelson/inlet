@@ -481,3 +481,18 @@ input of any device, but the menu had to correct or refuse what it got (`capture
 - [ ] Report the missing mapping to [gilrs upstream](https://gitlab.com/gilrs-project/gilrs/-/issues).
   The local workaround is covered by simulated input. An upstream report still needs a GitLab session and, for a
   database entry, the full controller GUID and mapping captured from the affected hardware.
+
+## 12. Chords and layers for a game's contexts
+
+Wanted by voxture (2026-12-31), whose bindings menu gets chords and whose ways to move become contexts.
+
+- [x] **Capture a chord:** `CaptureOptions::chords` collects what is held together, and `CapturedBinding::Chord` returns it.
+- [x] **The longest chord wins in all maps of a player**, not only within one action type.
+- [x] **A chord on an end of an axis:** `while_held` on a pair of buttons hides shorter bindings in all maps, like a chord of an action.
+- [x] **`ActiveContexts::push_with`:** a layer that takes only the buttons it uses (`ContextPriority::OverwriteExact`), one that also turns off
+  lower chords that are part of its longer ones (`OverwriteSimilar`), and one that
+  starts with what is held already (`carry_held`).
+- [x] **Buffered clash strategies wait for a chord of another map** of the player, while that map is active. The mouse and its
+  wheel do not wait, since their input lasts one update and would be lost.
+- [ ] A tap shorter than the buffer delay is lost. It could act once on release when no chord formed, which would make the
+  buffered strategies usable with longer delays.
