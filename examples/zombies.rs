@@ -9,8 +9,9 @@ use bevy::{
     window::{CursorGrabMode, CursorOptions},
 };
 use game::{
-    Action, ArenaPlugin, ArenaStep, BLAST_RADIUS, BODY, FOG_END, GUN_OFFSET, Horde, MAX_HEALTH,
-    Player, Scout, ScoutBlast, Shot, ZOMBIE_BODY, Zombie, arena_running, camera_pose,
+    Action, AimedPickup, ArenaPlugin, ArenaStep, BLAST_RADIUS, BODY, CRITICAL_HIT_HEIGHT, FOG_END,
+    FloatingIndicator, GUN_OFFSET, Horde, IndicatorKind, MAX_HEALTH, PICKUP_SIZE, Pickup, Player,
+    SMACK_COOLDOWN, Scout, ScoutBlast, Shot, ZOMBIE_BODY, Zombie, arena_running, camera_pose,
     menu::{ControlsMenu, primary_label},
     replay::{Ghost, Replay, ReplayStep},
 };
@@ -36,12 +37,14 @@ fn main() {
             Update,
             (
                 add_models,
+                animate_gun.after(add_models),
                 follow_player,
                 recenter_floor.after(follow_player),
                 update_hud,
                 update_overlay,
                 draw_shots,
                 draw_blasts,
+                draw_indicators.after(follow_player),
             )
                 .after(ReplayStep),
         )
@@ -63,6 +66,12 @@ enum HudText {
 }
 
 #[derive(Component)]
+struct Gun;
+
+#[derive(Component)]
+struct PickupPrompt;
+
+#[derive(Component)]
 struct Tracer(Timer);
 
 #[derive(Component)]
@@ -80,6 +89,9 @@ struct Models {
     blue: MeshMaterial3d<StandardMaterial>,
     zombie: Mesh3d,
     red: MeshMaterial3d<StandardMaterial>,
+    pickup: Mesh3d,
+    pickup_ammo: MeshMaterial3d<StandardMaterial>,
+    pickup_health: MeshMaterial3d<StandardMaterial>,
     barrel: Mesh3d,
     grip: Mesh3d,
     black: MeshMaterial3d<StandardMaterial>,
@@ -104,6 +116,9 @@ fn setup(
         blue: MeshMaterial3d(materials.add(Color::srgb_u8(37, 105, 249))),
         zombie: Mesh3d(meshes.add(Cuboid::from_size(ZOMBIE_BODY))),
         red: MeshMaterial3d(materials.add(Color::srgb_u8(230, 47, 51))),
+        pickup: Mesh3d(meshes.add(Cuboid::from_size(Vec3::splat(PICKUP_SIZE)))),
+        pickup_ammo: MeshMaterial3d(materials.add(Color::srgb_u8(255, 132, 32))),
+        pickup_health: MeshMaterial3d(materials.add(Color::srgb_u8(54, 223, 105))),
         barrel: Mesh3d(meshes.add(Cuboid::new(0.22, 0.18, 0.8))),
         grip: Mesh3d(meshes.add(Cuboid::new(0.17, 0.36, 0.21))),
         black: MeshMaterial3d(materials.add(Color::srgb_u8(16, 18, 23))),
@@ -169,7 +184,7 @@ fn setup(
             },
             ..default()
         },
-        camera_pose(&Transform::default(), false),
+        camera_pose(&Transform::default(), false, 0.0),
     ));
 
     let panel = BackgroundColor(Color::srgba(0.035, 0.055, 0.08, 0.92));
@@ -232,6 +247,7 @@ fn setup(
     commands
         .spawn((
             Overlay,
+            GlobalZIndex(1),
             BackgroundColor(Color::NONE),
             Node {
                 position_type: PositionType::Absolute,
@@ -249,6 +265,20 @@ fn setup(
                 TextFont::from_font_size(24.0),
                 TextLayout::justify(Justify::Center),
             ));
+            overlay.spawn((
+                PickupPrompt,
+                Text::default(),
+                TextFont::from_font_size(16.0),
+                TextLayout::justify(Justify::Center),
+                Node {
+                    position_type: PositionType::Absolute,
+                    top: percent(50),
+                    left: px(0),
+                    right: px(0),
+                    margin: UiRect::top(px(22)),
+                    ..default()
+                },
+            ));
         });
 }
 
@@ -259,6 +289,7 @@ fn add_models(
     zombies: Query<Entity, Added<Zombie>>,
     scouts: Query<Entity, Added<Scout>>,
     ghosts: Query<Entity, Added<Ghost>>,
+    pickups: Query<(Entity, &Pickup), Added<Pickup>>,
 ) {
     for player in &players {
         commands
@@ -270,16 +301,24 @@ fn add_models(
                     models.blue.clone(),
                     Transform::from_xyz(0.0, BODY.y * 0.5, 0.0),
                 ));
-                parent.spawn((
-                    models.barrel.clone(),
-                    models.black.clone(),
-                    Transform::from_translation(GUN_OFFSET),
-                ));
-                parent.spawn((
-                    models.grip.clone(),
-                    models.black.clone(),
-                    Transform::from_translation(GUN_OFFSET + Vec3::new(0.0, -0.19, 0.23)),
-                ));
+                parent
+                    .spawn((
+                        Gun,
+                        Transform::from_translation(GUN_OFFSET),
+                        Visibility::default(),
+                    ))
+                    .with_children(|gun| {
+                        gun.spawn((
+                            models.barrel.clone(),
+                            models.black.clone(),
+                            Transform::default(),
+                        ));
+                        gun.spawn((
+                            models.grip.clone(),
+                            models.black.clone(),
+                            Transform::from_xyz(0.0, -0.19, 0.23),
+                        ));
+                    });
             });
     }
     for zombie in &zombies {
@@ -316,21 +355,46 @@ fn add_models(
                 Transform::from_xyz(0.0, BODY.y * 0.5, 0.0),
             ));
     }
+    for (entity, pickup) in &pickups {
+        let material = match pickup {
+            Pickup::Ammo(_) => &models.pickup_ammo,
+            Pickup::Health(_) => &models.pickup_health,
+        };
+        commands
+            .entity(entity)
+            .insert((models.pickup.clone(), material.clone()));
+    }
+}
+
+fn animate_gun(player: Single<&Player>, mut gun: Single<&mut Transform, With<Gun>>) {
+    let elapsed = SMACK_COOLDOWN
+        .saturating_sub(player.smack_remaining)
+        .as_secs_f32();
+    let phase = (elapsed / 0.24).min(1.0);
+    let swing = if phase < 1.0 {
+        (phase * std::f32::consts::PI).sin()
+    } else {
+        0.0
+    };
+    gun.translation = GUN_OFFSET + Vec3::new(-0.38, 0.08, -0.30) * swing;
+    gun.rotation = Quat::from_rotation_y(1.2 * swing);
 }
 
 type ScoutPose<'w, 's> = Single<'w, 's, &'static Transform, (With<Scout>, Without<Camera3d>)>;
 
 fn follow_player(
-    player: Single<(&Transform, &InputBindings<Action>), Without<Camera3d>>,
+    player: Single<(&Transform, &Player, &InputBindings<Action>), Without<Camera3d>>,
     scout: Option<ScoutPose>,
     mut camera: Single<&mut Transform, With<Camera3d>>,
 ) {
     **camera = if let Some(scout) = scout {
-        let mut view = camera_pose(&scout, false);
-        view.rotation = scout.rotation * Quat::from_rotation_x(-0.24);
-        view
+        camera_pose(&scout, false, player.1.motion.look_pitch - 0.205)
     } else {
-        camera_pose(player.0, player.1.pressed(&Action::Zoom))
+        camera_pose(
+            player.0,
+            player.2.pressed(&Action::Zoom),
+            player.1.motion.look_pitch,
+        )
     };
 }
 
@@ -396,6 +460,73 @@ fn draw_blasts(
     }
 }
 
+fn draw_indicators(
+    mut commands: Commands,
+    camera: Single<(&Camera, &Transform), With<Camera3d>>,
+    mut indicators: Query<(Entity, &FloatingIndicator, Option<&mut Node>)>,
+) {
+    let (camera, pose) = camera.into_inner();
+    let view = GlobalTransform::from(*pose);
+    let viewport = camera.logical_viewport_size();
+    for (entity, indicator, node) in &mut indicators {
+        let screen = camera
+            .world_to_viewport(&view, indicator.position)
+            .ok()
+            .filter(|point| {
+                viewport
+                    .is_some_and(|size| point.cmpge(Vec2::ZERO).all() && point.cmple(size).all())
+            });
+        let display = if screen.is_some() {
+            Display::Flex
+        } else {
+            Display::None
+        };
+        if let Some(mut node) = node {
+            node.display = display;
+            if let Some(point) = screen {
+                node.left = px(point.x + 12.0);
+                node.top = px(point.y - 14.0);
+            }
+        } else {
+            let point = screen.unwrap_or_default();
+            let (label, color, size) = match indicator.kind {
+                IndicatorKind::Damage if indicator.amount > 1 => (
+                    indicator.amount.to_string(),
+                    Color::srgb_u8(255, 195, 76),
+                    30.0,
+                ),
+                IndicatorKind::Damage => (indicator.amount.to_string(), Color::WHITE, 22.0),
+                IndicatorKind::Ammo => (
+                    format!("+{}", indicator.amount),
+                    Color::srgb_u8(255, 132, 32),
+                    26.0,
+                ),
+                IndicatorKind::Health => (
+                    format!("+{}", indicator.amount),
+                    Color::srgb_u8(92, 238, 131),
+                    26.0,
+                ),
+            };
+            commands.entity(entity).insert((
+                Text::new(label),
+                TextFont::from_font_size(size),
+                TextColor(color),
+                TextShadow {
+                    offset: Vec2::splat(2.0),
+                    ..default()
+                },
+                Node {
+                    position_type: PositionType::Absolute,
+                    display,
+                    left: px(point.x + 12.0),
+                    top: px(point.y - 14.0),
+                    ..default()
+                },
+            ));
+        }
+    }
+}
+
 fn update_hud(
     player: Single<(&Player, &InputBindings<Action>)>,
     horde: Res<Horde>,
@@ -424,20 +555,25 @@ fn update_hud(
                 } else {
                     format!("Dash {:.1}s", player.motion.dash_remaining.as_secs_f32())
                 };
+                let smack = if player.smack_remaining.is_zero() {
+                    "Smack ready".to_owned()
+                } else {
+                    format!("Smack {:.1}s", player.smack_remaining.as_secs_f32())
+                };
                 format!(
-                    "Horde {0}  ·  Kills {1}/{0}\n{speed}  ·  {dash}\n{2}",
-                    horde.target,
-                    player.kills,
-                    replay.status(ghost.is_some()),
+                    "Horde {}  ·  Kills {}/{}\nAmmo {}  ·  {smack}\n{speed}  ·  {dash}\n{}",
+                    horde.target, player.kills, horde.next, player.ammo, replay.status(ghost.is_some()),
                 )
             }
             HudText::Controls => format!(
-                "WASD / Left stick   Move     ·     Mouse / Right stick   Aim     ·     {} / South   Jump (hold 1s for high jump)\n                 {} / Left stick click   Sprint     ·     {} / East   Dash     ·     Dash → Jump   Diagonal jump\n                 {} / Right Shift / RT   Shoot     ·     {} / LT   Zoom     ·     Hold Q / LB   Scout     ·     Esc / Select   Pause",
+                "WASD / Left stick   Move     ·     Mouse / Right stick   Aim     ·     {} / South   Jump (hold 1s for high jump)\n                 {} / Left stick click   Sprint     ·     {} / East   Dash     ·     Dash → Jump   Diagonal jump\n                 {} / Right Shift / RT   Shoot     ·     {} / LT   Zoom     ·     Hold Q / LB   Scout     ·     Esc / Select   Pause
+                 F / West   Gun smack     ·     E / North   Collect box     ·     Top {:.0}% hit   3 damage",
                 primary(Action::Jump),
                 primary(Action::Sprint),
                 primary(Action::Dash),
                 primary(Action::Shoot),
                 primary(Action::Zoom),
+                (1.0 - CRITICAL_HIT_HEIGHT) * 100.0,
             ),
         };
         if text.0 != value {
@@ -449,10 +585,11 @@ fn update_hud(
 fn update_overlay(
     player: Single<(&Player, &InputBindings<Action>)>,
     scout: Option<Single<Entity, With<Scout>>>,
-    menu: Res<ControlsMenu>,
+    (menu, aimed_pickup): (Res<ControlsMenu>, Res<AimedPickup>),
     contexts: Res<inlet::ActiveContexts>,
     mut overlay: Single<&mut BackgroundColor, With<Overlay>>,
-    mut prompt: Single<&mut Text, With<Prompt>>,
+    mut prompt: Single<&mut Text, (With<Prompt>, Without<PickupPrompt>)>,
+    mut pickup_prompt: Single<&mut Text, With<PickupPrompt>>,
 ) {
     let running = arena_running(contexts);
     let value = if !running {
@@ -466,6 +603,19 @@ fn update_overlay(
     };
     if prompt.0 != value {
         prompt.0 = value;
+    }
+    let pickup = if running && player.0.health > 0 && scout.is_none() {
+        match aimed_pickup.0 {
+            Some(Pickup::Ammo(amount)) => format!("E / North   Pick up {amount} ammo"),
+            Some(Pickup::Health(_)) if player.0.health == MAX_HEALTH => "Health full".into(),
+            Some(Pickup::Health(percent)) => format!("E / North   Pick up {percent}% health"),
+            None => String::new(),
+        }
+    } else {
+        String::new()
+    };
+    if pickup_prompt.0 != pickup {
+        pickup_prompt.0 = pickup;
     }
     let background = if !running || player.0.health == 0 {
         Color::srgba(0.035, 0.055, 0.08, 0.86)

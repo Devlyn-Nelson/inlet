@@ -500,14 +500,16 @@ impl ContextClaims {
             if !state.simultaneous {
                 continue;
             }
-            let last = &candidate.kinds[candidate.kinds.len() - 1];
+            // An axis has inputs of its own after those of its guard.
+            let last = state.chord.len() - 1;
+            let button = &candidate.kinds[last];
             if candidates.iter().any(|other| {
                 other.player == candidate.player
                     && other.kinds.len() > 1
                     && other.kinds != candidate.kinds
-                    && other.kinds.contains(last)
+                    && other.kinds.contains(button)
             }) {
-                state.prefix = candidate.kinds.len() - 1;
+                state.prefix = last;
             }
         }
         candidates.sort_unstable_by_key(|candidate| std::cmp::Reverse(candidate.priority));
@@ -521,10 +523,11 @@ impl ContextClaims {
                 order,
                 is_axis,
             } = candidate;
-            if let Some((key, index)) = order
-                && claims.orders[&key][index].prefix < kinds.len()
-            {
-                continue;
+            if let Some((key, index)) = order {
+                let state = &claims.orders[&key][index];
+                if state.prefix < state.chord.len() {
+                    continue;
+                }
             }
             if kinds
                 .iter()

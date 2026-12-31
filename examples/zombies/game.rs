@@ -5,7 +5,10 @@ pub mod menu;
 #[path = "replay.rs"]
 pub mod replay;
 
-use std::time::Duration;
+use std::{
+    hash::{BuildHasher, RandomState},
+    time::Duration,
+};
 
 use bevy::prelude::*;
 use inlet::{
@@ -21,7 +24,18 @@ use inlet::{
 
 pub const BODY: Vec3 = Vec3::new(0.8, 2.0, 0.65);
 pub const ZOMBIE_BODY: Vec3 = Vec3::new(0.85, 1.9, 0.85);
+pub const ZOMBIE_HEALTH: u8 = 3;
+const ZOMBIE_SPACING: Vec2 = Vec2::new(ZOMBIE_BODY.x * 0.5, ZOMBIE_BODY.z * 0.5);
+pub const CRITICAL_HIT_HEIGHT: f32 = 0.75;
+const CRITICAL_DAMAGE: u8 = 3;
+const MAX_LOOK_PITCH: f32 = 1.4;
 pub const MAX_HEALTH: u32 = 100;
+pub const STARTING_AMMO: u32 = 9;
+pub const SMACK_COOLDOWN: Duration = Duration::from_millis(1500);
+const SMACK_REACH: f32 = 1.85;
+pub const PICKUP_SIZE: f32 = 0.45;
+pub const PICKUP_REACH: f32 = 3.0;
+pub const LOOT_OUTCOMES: u64 = 2_000;
 pub const FOG_END: f32 = 35.0;
 pub const RESPAWN_DISTANCE: f32 = 46.0;
 pub const BLAST_RADIUS: f32 = 4.5;
@@ -39,6 +53,7 @@ const HIT_INTERVAL: Duration = Duration::from_secs(1);
 const HIT_DAMAGE: u32 = 10;
 const CHEAT_WINDOW: Duration = Duration::from_millis(900);
 const CAMERA_LEFT: f32 = -1.02;
+const CAMERA_HEIGHT: f32 = 2.1;
 
 #[derive(Clone, Copy)]
 enum Direction {
@@ -67,6 +82,8 @@ pub enum Action {
     Dash,
     DiagonalJump,
     Shoot,
+    Smack,
+    Collect,
     Zoom,
     MoreZombies,
     FewerZombies,
@@ -142,17 +159,24 @@ fn controls() -> InputBindings<Action> {
             Scout,
             vec![KeyCode::KeyQ.into(), GamepadButton::LeftTrigger.into()].into(),
         )
-        .with_value_binding(
+        .with_dual_value_binding(
             MouseLook,
-            AxisBinding::mouse_x_motion()
-                .with_modifier(AxisModifier::sensitivity(-0.003))
+            (
+                AxisBinding::mouse_x_motion().with_modifier(AxisModifier::sensitivity(-0.003)),
+                AxisBinding::mouse_y_motion().with_modifier(AxisModifier::sensitivity(-0.003)),
+            )
                 .into(),
         )
-        .with_value_binding(
+        .with_dual_value_binding(
             StickLook,
-            AxisBinding::gamepad_right_stick_x()
-                .with_modifier(AxisModifier::dead_zone(0.16))
-                .with_modifier(AxisModifier::sensitivity(-2.8))
+            (
+                AxisBinding::gamepad_right_stick_x()
+                    .with_modifier(AxisModifier::dead_zone(0.16))
+                    .with_modifier(AxisModifier::sensitivity(-2.8)),
+                AxisBinding::gamepad_right_stick_y()
+                    .with_modifier(AxisModifier::dead_zone(0.16))
+                    .with_modifier(AxisModifier::sensitivity(1.0)),
+            )
                 .into(),
         )
         .with_action_binding(
@@ -183,6 +207,14 @@ fn controls() -> InputBindings<Action> {
                 ),
             ]
             .into(),
+        )
+        .with_action_binding(
+            Smack,
+            vec![KeyCode::KeyF.into(), GamepadButton::West.into()].into(),
+        )
+        .with_action_binding(
+            Collect,
+            vec![KeyCode::KeyE.into(), GamepadButton::North.into()].into(),
         )
         .with_action_binding(
             Zoom,
@@ -220,6 +252,7 @@ fn controls() -> InputBindings<Action> {
 #[derive(Resource)]
 pub struct Horde {
     pub target: usize,
+    pub next: usize,
     spawn_index: usize,
     initial_wave: bool,
 }
@@ -228,6 +261,7 @@ impl Default for Horde {
     fn default() -> Self {
         Self {
             target: 1,
+            next: 1,
             spawn_index: 0,
             initial_wave: true,
         }
@@ -237,6 +271,8 @@ impl Default for Horde {
 #[derive(Component)]
 pub struct Player {
     pub health: u32,
+    pub ammo: u32,
+    pub smack_remaining: Duration,
     pub kills: usize,
     pub motion: Motion,
 }
@@ -245,6 +281,8 @@ impl Default for Player {
     fn default() -> Self {
         Self {
             health: MAX_HEALTH,
+            ammo: STARTING_AMMO,
+            smack_remaining: Duration::ZERO,
             kills: 0,
             motion: Motion::default(),
         }
@@ -255,6 +293,7 @@ impl Default for Player {
 pub struct Motion {
     pub sprinting: bool,
     pub dash_remaining: Duration,
+    pub look_pitch: f32,
     last_movement: Option<Vec3>,
     combo_direction: Option<Vec3>,
     vertical_speed: f32,
@@ -341,10 +380,88 @@ impl Motion {
     }
 }
 
-#[derive(Component, Default)]
+#[derive(Component)]
 pub struct Zombie {
-    contact: Duration,
+    pub health: u8,
+    hit_cooldown: Duration,
 }
+
+impl Default for Zombie {
+    fn default() -> Self {
+        Self {
+            health: ZOMBIE_HEALTH,
+            hit_cooldown: Duration::ZERO,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IndicatorKind {
+    Damage,
+    Ammo,
+    Health,
+}
+
+#[derive(Component)]
+pub struct FloatingIndicator {
+    pub position: Vec3,
+    pub amount: u32,
+    pub kind: IndicatorKind,
+    velocity_y: f32,
+}
+
+impl FloatingIndicator {
+    fn new(position: Vec3, amount: u32, kind: IndicatorKind) -> Self {
+        Self {
+            position: position + Vec3::Y * 0.15,
+            amount,
+            kind,
+            velocity_y: 3.2,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Component)]
+pub enum Pickup {
+    Ammo(u32),
+    Health(u32),
+}
+
+impl Pickup {
+    pub fn from_roll(roll: u64) -> Self {
+        // 1,900 ammo outcomes with 285 triple boxes, and 100 health
+        // outcomes with five double heals.
+        match roll {
+            0..=284 => Self::Ammo(3),
+            285..=1899 => Self::Ammo(1),
+            1900..=1904 => Self::Health(10),
+            _ => Self::Health(5),
+        }
+    }
+}
+
+#[derive(Default, Resource)]
+struct LootRoll {
+    seed: RandomState,
+    next: u64,
+}
+
+impl LootRoll {
+    fn pickup(&mut self) -> Pickup {
+        // Drop the incomplete final interval to keep all outcomes equally likely.
+        let limit = u64::MAX - u64::MAX % LOOT_OUTCOMES;
+        loop {
+            let roll = self.seed.hash_one(self.next);
+            self.next = self.next.wrapping_add(1);
+            if roll < limit {
+                return Pickup::from_roll(roll % LOOT_OUTCOMES);
+            }
+        }
+    }
+}
+
+#[derive(Default, Resource)]
+pub struct AimedPickup(pub Option<Pickup>);
 
 #[derive(Component)]
 pub struct Scout;
@@ -372,6 +489,8 @@ impl Plugin for ArenaPlugin {
             InputManagementPlugin::<menu::PauseAction>::new(),
         ))
         .init_resource::<Horde>()
+        .init_resource::<LootRoll>()
+        .init_resource::<AimedPickup>()
         .init_resource::<menu::ControlsMenu>()
         .init_resource::<replay::Replay>()
         .add_message::<Shot>()
@@ -386,10 +505,14 @@ impl Plugin for ArenaPlugin {
             Update,
             (
                 control_player,
+                advance_indicators,
                 update_scout,
+                smack,
                 shoot,
+                resolve_kills,
                 chase_player,
                 maintain_horde,
+                collect_pickup,
                 replay::move_ghost,
             )
                 .chain()
@@ -413,6 +536,8 @@ fn spawn_player(mut commands: Commands, mut contexts: ResMut<ActiveContexts>) {
     ));
 }
 
+type ArenaCleanup<'w, 's> = Query<'w, 's, Entity, Or<(With<Zombie>, With<Pickup>)>>;
+
 fn control_player(
     mut commands: Commands,
     mut jump_events: MessageReader<InletEvent<Action>>,
@@ -424,25 +549,25 @@ fn control_player(
         &InputBindings<Action>,
         &PlayerIndex,
     )>,
-    zombies: Query<Entity, With<Zombie>>,
+    cleanup: ArenaCleanup,
 ) {
     let (mut pose, mut player, input, index) = player.into_inner();
     let released_after = jump_release(&mut jump_events, index);
 
     if input.just_pressed(&Action::MoreZombies) {
-        horde.target = horde.target.saturating_add(1);
+        horde.next = horde.next.saturating_add(1);
         player.kills = 0;
     }
-    if input.just_pressed(&Action::FewerZombies) && horde.target > 1 {
-        horde.target -= 1;
+    if input.just_pressed(&Action::FewerZombies) && horde.next > 1 {
+        horde.next -= 1;
         player.kills = 0;
     }
     if input.just_pressed(&Action::Restart) {
         *pose = Transform::default();
         *player = Player::default();
         *horde = Horde::default();
-        for zombie in &zombies {
-            commands.entity(zombie).despawn();
+        for entity in &cleanup {
+            commands.entity(entity).despawn();
         }
         return;
     }
@@ -479,8 +604,10 @@ fn move_actor(
 ) {
     let dt = delta.as_secs_f32();
     motion.advance_jump(&mut pose.translation, dt);
-    let yaw = input.get_value(&Action::MouseLook) + input.get_value(&Action::StickLook) * dt;
-    pose.rotate_y(yaw);
+    let look =
+        input.get_dual_value(&Action::MouseLook) + input.get_dual_value(&Action::StickLook) * dt;
+    pose.rotate_y(look.x);
+    motion.look_pitch = (motion.look_pitch + look.y).clamp(-MAX_LOOK_PITCH, MAX_LOOK_PITCH);
     motion.dash_remaining = motion.dash_remaining.saturating_sub(delta);
     if input.pressed(&Action::Scout) {
         motion.pending_jump = None;
@@ -519,18 +646,17 @@ fn world_movement(pose: &Transform, input: Vec2) -> Vec3 {
 }
 
 type ScoutTargets<'w, 's> =
-    Query<'w, 's, (Entity, &'static Transform), (With<Zombie>, Without<Scout>)>;
+    Query<'w, 's, (&'static Transform, &'static mut Zombie), Without<Scout>>;
 
 fn update_scout(
     mut commands: Commands,
     time: Res<Time>,
-    mut horde: ResMut<Horde>,
     mut blasts: MessageWriter<ScoutBlast>,
-    player: Single<(&Transform, &mut Player, &InputBindings<Action>), Without<Scout>>,
+    player: Single<(&Transform, &Player, &InputBindings<Action>), Without<Scout>>,
     scout: Option<Single<(Entity, &mut Transform), With<Scout>>>,
-    zombies: ScoutTargets,
+    mut zombies: ScoutTargets,
 ) {
-    let (pose, mut player, input) = player.into_inner();
+    let (pose, player, input) = player.into_inner();
     let valid = player.health > 0 && !input.just_pressed(&Action::Restart);
     let center = pose.translation.with_y(SCOUT_HEIGHT);
     let advance = |scout: &mut Transform| {
@@ -550,10 +676,15 @@ fn update_scout(
         if valid && input.just_released(&Action::Scout) {
             let center = scout.translation.with_y(0.0);
             blasts.write(ScoutBlast { center });
-            for (entity, zombie) in &zombies {
-                if zombie.translation.with_y(0.0).distance_squared(center) <= BLAST_RADIUS.powi(2) {
-                    commands.entity(entity).despawn();
-                    credit_kill(&mut player, &mut horde);
+            for (zombie_pose, mut zombie) in &mut zombies {
+                let position = zombie_pose.translation;
+                if position.with_y(0.0).distance_squared(center) <= BLAST_RADIUS.powi(2) {
+                    hit_zombie(
+                        &mut commands,
+                        &mut zombie,
+                        ZOMBIE_HEALTH,
+                        position + Vec3::Y * ZOMBIE_BODY.y * 0.65,
+                    );
                 }
             }
         }
@@ -565,32 +696,126 @@ fn update_scout(
     }
 }
 
-fn credit_kill(player: &mut Player, horde: &mut Horde) {
-    player.kills += 1;
-    if player.kills >= horde.target {
-        horde.target = horde.target.saturating_add(1);
-        player.kills = 0;
+fn resolve_kills(
+    mut commands: Commands,
+    mut player: Single<&mut Player>,
+    mut horde: ResMut<Horde>,
+    mut loot: ResMut<LootRoll>,
+    zombies: Query<(Entity, &Zombie, &Transform)>,
+) {
+    for (entity, zombie, pose) in &zombies {
+        if zombie.health > 0 {
+            continue;
+        }
+        commands.entity(entity).despawn();
+        commands.spawn((
+            loot.pickup(),
+            Transform::from_translation(pose.translation.with_y(PICKUP_SIZE * 0.5)),
+        ));
+
+        player.kills += 1;
+        if player.kills >= horde.next {
+            horde.target = horde.target.saturating_add(1);
+            horde.next = horde.target.ilog2() as usize;
+            player.kills = 0;
+        }
     }
 }
 
-pub fn camera_pose(player: &Transform, zoom: bool) -> Transform {
+pub fn camera_pose(player: &Transform, zoom: bool, look_pitch: f32) -> Transform {
     let distance = if zoom { 2.85 } else { 5.8 };
-    // Camera and player share a heading. The reticle looks just down from level.
+    let pitch = (look_pitch - 0.035).clamp(-MAX_LOOK_PITCH, MAX_LOOK_PITCH);
     Transform::from_translation(
-        player.translation + player.rotation * Vec3::new(CAMERA_LEFT, 1.79, distance),
+        player.translation + player.rotation * Vec3::new(CAMERA_LEFT, CAMERA_HEIGHT, distance),
     )
-    .with_rotation(player.rotation * Quat::from_rotation_x(-0.035))
+    .with_rotation(player.rotation * Quat::from_rotation_x(pitch))
+}
+
+fn hit_zombie(commands: &mut Commands, zombie: &mut Zombie, amount: u8, position: Vec3) {
+    zombie.health = zombie.health.saturating_sub(amount);
+    commands.spawn(FloatingIndicator::new(
+        position,
+        u32::from(amount),
+        IndicatorKind::Damage,
+    ));
+}
+
+fn advance_indicators(
+    mut commands: Commands,
+    time: Res<Time>,
+    player: Single<&InputBindings<Action>, With<Player>>,
+    mut indicators: Query<(Entity, &mut FloatingIndicator)>,
+) {
+    let dt = time.delta_secs();
+    let restart = player.just_pressed(&Action::Restart);
+    for (entity, mut indicator) in &mut indicators {
+        indicator.position.y += (indicator.velocity_y - 0.5 * GRAVITY * dt) * dt;
+        indicator.velocity_y -= GRAVITY * dt;
+        if restart || indicator.position.y < 0.0 {
+            commands.entity(entity).despawn();
+        }
+    }
+}
+
+fn range_to_floor(origin: Vec3, direction: Dir3, range: f32) -> f32 {
+    if direction.y < 0.0 {
+        range.min(origin.y / -direction.y)
+    } else {
+        range
+    }
+}
+
+fn smack(
+    mut commands: Commands,
+    time: Res<Time>,
+    player: Single<(&Transform, &mut Player, &InputBindings<Action>)>,
+    mut zombies: Query<(&Transform, &mut Zombie)>,
+) {
+    let (pose, mut player, input) = player.into_inner();
+    player.smack_remaining = player.smack_remaining.saturating_sub(time.delta());
+    if player.health == 0
+        || input.just_pressed(&Action::Restart)
+        || input.pressed(&Action::Scout)
+        || !player.smack_remaining.is_zero()
+        || !input.just_pressed(&Action::Smack)
+    {
+        return;
+    }
+    player.smack_remaining = SMACK_COOLDOWN;
+    let forward = pose.forward();
+    let nearest = zombies
+        .iter_mut()
+        .filter_map(|(zombie_pose, zombie)| {
+            let offset = zombie_pose.translation - pose.translation;
+            let horizontal = offset.with_y(0.0);
+            let distance = horizontal.length();
+            (zombie.health > 0
+                && distance <= SMACK_REACH
+                && horizontal.dot(*forward) >= distance * 0.5
+                && offset.y > -ZOMBIE_BODY.y
+                && offset.y < BODY.y)
+                .then_some((distance, zombie_pose.translation, zombie))
+        })
+        .min_by(|(a, _, _), (b, _, _)| a.total_cmp(b));
+    if let Some((_, position, mut zombie)) = nearest {
+        hit_zombie(
+            &mut commands,
+            &mut zombie,
+            1,
+            position + Vec3::Y * ZOMBIE_BODY.y * 0.65,
+        );
+    }
 }
 
 fn shoot(
     mut commands: Commands,
     mut shots: MessageWriter<Shot>,
-    mut horde: ResMut<Horde>,
     player: Single<(&Transform, &mut Player, &InputBindings<Action>)>,
-    zombies: Query<(Entity, &Transform), With<Zombie>>,
+    mut zombies: Query<(Entity, &Transform, &mut Zombie)>,
 ) {
     let (pose, mut player, input) = player.into_inner();
     if player.health == 0
+        || player.ammo == 0
         || input.just_pressed(&Action::Restart)
         || input.pressed(&Action::Scout)
         || !input.just_pressed(&Action::Shoot)
@@ -598,30 +823,44 @@ fn shoot(
         return;
     }
 
-    let camera = camera_pose(pose, input.pressed(&Action::Zoom));
+    player.ammo -= 1;
+    let camera = camera_pose(pose, input.pressed(&Action::Zoom), player.motion.look_pitch);
+    let forward = camera.forward();
     let muzzle = pose.transform_point(MUZZLE);
-    let camera_to_muzzle = (camera.translation - muzzle).dot(*camera.back());
-    let aim_start = camera.translation + *camera.forward() * camera_to_muzzle;
-    let aim_range = FOG_END - camera_to_muzzle;
+    let camera_range = range_to_floor(camera.translation, forward, FOG_END);
+    let camera_to_muzzle = (muzzle - camera.translation)
+        .dot(*forward)
+        .clamp(0.0, camera_range);
+    let aim_start = camera.translation + *forward * camera_to_muzzle;
+    let aim_range = camera_range - camera_to_muzzle;
     let nearest = |origin: Vec3, direction: Dir3, range: f32| {
         zombies
             .iter()
-            .filter_map(|(entity, zombie)| {
+            .filter(|(_, _, zombie)| zombie.health > 0)
+            .filter_map(|(entity, zombie, _)| {
                 let center = zombie.translation + Vec3::Y * (ZOMBIE_BODY.y * 0.5);
                 let hit = ray_box_distance(origin - center, *direction, ZOMBIE_BODY * 0.5, range)?;
                 Some((entity, hit))
             })
             .min_by(|(_, a), (_, b)| a.total_cmp(b))
     };
-    let aim = nearest(aim_start, camera.forward(), aim_range)
+    let aim = nearest(aim_start, forward, aim_range)
         .map_or(aim_range, |(_, distance)| (distance + 0.01).min(aim_range));
-    let target = aim_start + *camera.forward() * aim;
+    let target = aim_start + *forward * aim;
     let direction = Dir3::new(target - muzzle).expect("the aim line is offset from the muzzle");
     let end = if let Some((entity, distance)) = nearest(muzzle, direction, muzzle.distance(target))
     {
-        commands.entity(entity).despawn();
-        credit_kill(&mut player, &mut horde);
-        muzzle + *direction * distance
+        let point = muzzle + *direction * distance;
+        if let Ok((_, zombie_pose, mut zombie)) = zombies.get_mut(entity) {
+            let height = point.y - zombie_pose.translation.y;
+            let damage = if height >= ZOMBIE_BODY.y * CRITICAL_HIT_HEIGHT {
+                CRITICAL_DAMAGE
+            } else {
+                1
+            };
+            hit_zombie(&mut commands, &mut zombie, damage, point);
+        }
+        point
     } else {
         target
     };
@@ -647,30 +886,121 @@ fn ray_box_distance(origin: Vec3, direction: Vec3, half_size: Vec3, range: f32) 
     (enter <= exit).then_some(enter)
 }
 
+fn collect_pickup(
+    mut commands: Commands,
+    mut aimed: ResMut<AimedPickup>,
+    player: Single<(&Transform, &mut Player, &InputBindings<Action>)>,
+    pickups: Query<(Entity, &Pickup, &Transform)>,
+) {
+    let (pose, mut player, input) = player.into_inner();
+    aimed.0 = None;
+    if player.health == 0 || input.just_pressed(&Action::Restart) || input.pressed(&Action::Scout) {
+        return;
+    }
+    let camera = camera_pose(pose, input.pressed(&Action::Zoom), player.motion.look_pitch);
+    let forward = camera.forward();
+    let range = range_to_floor(camera.translation, forward, FOG_END);
+    let nearest = pickups
+        .iter()
+        .filter_map(|(entity, pickup, transform)| {
+            let hit = ray_box_distance(
+                camera.translation - transform.translation,
+                *forward,
+                Vec3::splat(PICKUP_SIZE * 0.5),
+                range,
+            )?;
+            Some((hit, entity, *pickup, transform.translation))
+        })
+        .min_by(|(a, ..), (b, ..)| a.total_cmp(b));
+    let Some((_, entity, pickup, position)) = nearest else {
+        return;
+    };
+    let reach_origin = pose.translation + Vec3::Y * BODY.y * 0.5;
+    if reach_origin.distance_squared(position) > PICKUP_REACH.powi(2) {
+        return;
+    }
+    aimed.0 = Some(pickup);
+
+    if !input.just_pressed(&Action::Collect) {
+        return;
+    }
+    let (amount, kind) = match pickup {
+        Pickup::Ammo(ammo) => {
+            let before = player.ammo;
+            player.ammo = player.ammo.saturating_add(ammo);
+            (player.ammo - before, IndicatorKind::Ammo)
+        }
+        Pickup::Health(percent) => {
+            let before = player.health;
+            player.health = (player.health + MAX_HEALTH * percent / 100).min(MAX_HEALTH);
+            (player.health - before, IndicatorKind::Health)
+        }
+    };
+    if amount > 0 {
+        commands.entity(entity).despawn();
+        commands.spawn(FloatingIndicator::new(
+            position + Vec3::Y * 0.65,
+            amount,
+            kind,
+        ));
+        aimed.0 = None;
+    }
+}
+
 fn chase_player(
     time: Res<Time>,
     player: Single<(&Transform, &mut Player), Without<Zombie>>,
     mut zombies: Query<(&mut Transform, &mut Zombie)>,
+    mut settled: Local<Vec<Vec2>>,
 ) {
     let (pose, mut player) = player.into_inner();
     if player.health == 0 {
         return;
     }
+    settled.clear();
     for (mut zombie_pose, mut zombie) in &mut zombies {
         let offset = (pose.translation - zombie_pose.translation).with_y(0.0);
         // Leave a little overlap so the touch test is stable at walking speed.
         let gap = (offset.length() - 0.55).max(0.0);
-        zombie_pose.translation += offset.normalize_or_zero() * gap.min(2.15 * time.delta_secs());
-        if bodies_touch(pose, &zombie_pose) {
-            zombie.contact += time.delta();
-            while zombie.contact >= HIT_INTERVAL {
-                zombie.contact -= HIT_INTERVAL;
-                player.health = player.health.saturating_sub(HIT_DAMAGE);
-            }
-        } else {
-            zombie.contact = Duration::ZERO;
+        let destination = zombie_pose.translation
+            + offset.normalize_or_zero() * gap.min(2.15 * time.delta_secs());
+        let position = separate_zombie(destination.xz(), &settled);
+        settled.push(position);
+        zombie_pose.translation.x = position.x;
+        zombie_pose.translation.z = position.y;
+
+        zombie.hit_cooldown = zombie.hit_cooldown.saturating_sub(time.delta());
+        if zombie.hit_cooldown.is_zero() && bodies_touch(pose, &zombie_pose) {
+            player.health = player.health.saturating_sub(HIT_DAMAGE);
+            zombie.hit_cooldown = HIT_INTERVAL;
         }
     }
+}
+
+fn separate_zombie(destination: Vec2, settled: &[Vec2]) -> Vec2 {
+    let overlaps = |position: Vec2, other: Vec2| {
+        position.cmpgt(other - ZOMBIE_SPACING).all() && position.cmplt(other + ZOMBIE_SPACING).all()
+    };
+    if !settled.iter().any(|&other| overlaps(destination, other)) {
+        return destination;
+    }
+
+    // Try the nearest free position in each cardinal direction. Moving past
+    // one zombie can expose another, so keep going until the lane is clear.
+    let mut nearest = destination;
+    let mut nearest_distance = f32::INFINITY;
+    for (axis, sign) in [(0, -1.0), (0, 1.0), (1, -1.0), (1, 1.0)] {
+        let mut candidate = destination;
+        while let Some(&other) = settled.iter().find(|&&other| overlaps(candidate, other)) {
+            candidate[axis] = other[axis] + sign * ZOMBIE_SPACING[axis];
+        }
+        let distance = (candidate[axis] - destination[axis]).abs();
+        if distance < nearest_distance {
+            nearest = candidate;
+            nearest_distance = distance;
+        }
+    }
+    nearest
 }
 
 fn bodies_touch(player: &Transform, zombie: &Transform) -> bool {

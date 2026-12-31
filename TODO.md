@@ -488,7 +488,7 @@ Wanted by voxture (2026-12-31), whose bindings menu gets chords and whose ways t
 
 - [x] **Capture a chord:** `CaptureOptions::chords` collects what is held together, and `CapturedBinding::Chord` returns it.
 - [x] **Chord priority:** higher priorities consume shared inputs across active maps and contexts.
-- [x] **Ordered chords:** require a fresh press after an out-of-order input.
+- [x] **Ordered chords:** require a fresh press after an out-of-order input. On an end of an axis, a guard with the end's button in it is the whole chord.
 - [x] **The longest chord wins at equal priority** in all maps of a player under the default clash strategy.
 - [x] **A chord on an end of an axis:** `while_held` on a pair of buttons hides shorter bindings in all maps, like a chord of an action.
 - [x] **`ActiveContexts::push_with`:** a layer that takes only the buttons it uses (`ContextPriority::OverwriteExact`), one that also turns off

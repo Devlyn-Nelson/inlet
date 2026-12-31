@@ -538,6 +538,23 @@ fn configured_chords_round_trip_and_legacy_arrays_keep_defaults() {
     let ordered = ButtonChord::ordered(buttons).with_priority(5);
     let data = serde_json::to_string(&ordered).unwrap();
     assert_eq!(serde_json::from_str::<ButtonChord>(&data).unwrap(), ordered);
+    // RON is stricter about enums in formats that have no tags.
+    let stick = inlet::button::BevyAxisButton::stick_as_dpad(
+        GamepadAxis::RightStickY,
+        inlet::button::StickDirection::Negative,
+    );
+    let mixed = vec![GamepadButton::LeftTrigger.into(), stick.into(), X.into()];
+    for chord in [
+        ButtonChord::new(mixed.clone()),
+        ButtonChord::ordered(mixed).with_priority(4),
+    ] {
+        let data = ron::to_string(&chord).unwrap();
+        assert_eq!(
+            ron::from_str::<ButtonChord>(&data).unwrap(),
+            chord,
+            "{data}"
+        );
+    }
 }
 
 #[test]
@@ -612,4 +629,78 @@ fn ordered_guards_require_a_fresh_press_for_contexts_and_axes() {
     assert!(pressed(&app, id)[3]);
     assert_eq!(zoom(&app), 1.0);
     assert!(!pressed(&app, id)[2]);
+}
+
+/// An ordered chord of LB and X on an end of an axis, made by a guard with both. X alone, X before LB and other
+/// chords behave as for a chord on an action.
+#[test]
+fn an_ordered_chord_can_be_the_end_of_an_axis() {
+    let (mut app, id) = app(None, false);
+    app.add_plugins(InputManagementPlugin::<View>::new());
+    let end = |priority| {
+        let chord = ButtonChord::ordered(vec![LB.into(), X.into()]).with_priority(priority);
+        let end = AxisBinding::buttons_optional(Some(X.into()), None).while_held(chord);
+        ValueBinding::from_bindings(vec![end])
+    };
+    let long = ButtonChord::new(vec![LB.into(), X.into(), RB.into()]);
+    app.world_mut().entity_mut(id).insert((
+        InputBindings::new()
+            .with_context(BASE)
+            .with_action_binding(Base::X, X.into())
+            .with_action_binding(Base::Chord, long.into()),
+        InputBindings::new()
+            .with_context(BASE)
+            .with_value_binding(View::Zoom, end(1)),
+    ));
+    app.update();
+    let state = |app: &App| {
+        let base = app.world().get::<InputBindings<Base>>(id).unwrap();
+        let view = app.world().get::<InputBindings<View>>(id).unwrap();
+        (
+            view.get_value(&View::Zoom),
+            base.pressed(&Base::X),
+            base.pressed(&Base::Chord),
+        )
+    };
+    set(&mut app, X, true);
+    set(&mut app, LB, true);
+    assert_eq!(state(&app), (0.0, true, false));
+    set(&mut app, X, false);
+    set(&mut app, X, true);
+    assert_eq!(state(&app), (1.0, false, false));
+    // A longer chord wins, unless this one has a higher priority.
+    set(&mut app, RB, true);
+    assert_eq!(state(&app), (0.0, false, true));
+    for key in [RB, X, LB] {
+        set(&mut app, key, false);
+    }
+    app.world_mut()
+        .get_mut::<InputBindings<View>>(id)
+        .unwrap()
+        .register_value_binding(View::Zoom, end(2));
+    app.update();
+    for key in [LB, X, RB] {
+        set(&mut app, key, true);
+    }
+    assert_eq!(state(&app), (1.0, false, false));
+}
+
+/// An ordered guard of two buttons before an end claims all three.
+#[test]
+fn an_ordered_guard_claims_its_inputs() {
+    let (mut app, id) = app(None, false);
+    app.add_plugins(InputManagementPlugin::<View>::new());
+    let guard = ButtonChord::ordered(vec![LB.into(), RB.into()]);
+    let end = AxisBinding::buttons_optional(Some(X.into()), None).while_held(guard);
+    app.world_mut().entity_mut(id).insert(
+        InputBindings::new()
+            .with_context(BASE)
+            .with_value_binding(View::Zoom, ValueBinding::from_bindings(vec![end])),
+    );
+    app.update();
+    for key in [LB, RB, X] {
+        set(&mut app, key, true);
+    }
+    // LB + X of the base layer is shorter.
+    assert_eq!(pressed(&app, id)[..3], [false; 3]);
 }

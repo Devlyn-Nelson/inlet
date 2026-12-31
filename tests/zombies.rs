@@ -3,10 +3,16 @@ mod game;
 
 use std::time::Duration;
 
-use bevy::{input::InputPlugin, prelude::*, time::TimeUpdateStrategy};
+use bevy::{
+    input::{InputPlugin, mouse::MouseMotion},
+    prelude::*,
+    time::TimeUpdateStrategy,
+};
 use game::{
-    Action, ArenaPlugin, BODY, COMBO_WINDOW, DASH_COOLDOWN, FOG_END, GUN_OFFSET, Horde, MAX_HEALTH,
-    Player, Shot, Zombie, camera_pose,
+    Action, AimedPickup, ArenaPlugin, BODY, COMBO_WINDOW, CRITICAL_HIT_HEIGHT, DASH_COOLDOWN,
+    FOG_END, FloatingIndicator, GUN_OFFSET, Horde, IndicatorKind, LOOT_OUTCOMES, MAX_HEALTH,
+    PICKUP_SIZE, Pickup, Player, SMACK_COOLDOWN, STARTING_AMMO, Shot, ZOMBIE_BODY, ZOMBIE_HEALTH,
+    Zombie, camera_pose,
 };
 use inlet::{InputBindings, VirtualInput};
 
@@ -89,6 +95,22 @@ impl Arena {
         *self.app.world().get(self.player).unwrap()
     }
 
+    fn camera(&self, zoom: bool) -> Transform {
+        camera_pose(&self.pose(), zoom, self.player().motion.look_pitch)
+    }
+
+    fn mouse_motion(&mut self, delta: Vec2) {
+        self.app.world_mut().write_message(MouseMotion { delta });
+    }
+
+    fn aim_at_height(&mut self, position: Vec3) {
+        let camera = self.camera(false);
+        let desired = (position.y - camera.translation.y).atan2(camera.translation.z - position.z);
+        let current = camera.forward().y.asin();
+        self.mouse_motion(Vec2::new(0.0, (current - desired) / 0.003));
+        self.step(1);
+    }
+
     fn inputs(&self) -> &InputBindings<Action> {
         self.app.world().get(self.player).unwrap()
     }
@@ -98,6 +120,32 @@ impl Arena {
             .world_mut()
             .spawn((Zombie::default(), Transform::from_translation(position)))
             .id()
+    }
+
+    fn set_horde(&mut self, target: usize) {
+        let mut horde = self.app.world_mut().resource_mut::<Horde>();
+        horde.target = target;
+        horde.next = target.max(1);
+    }
+
+    fn add_pickup(&mut self, pickup: Pickup, position: Vec3) -> Entity {
+        self.app
+            .world_mut()
+            .spawn((pickup, Transform::from_translation(position)))
+            .id()
+    }
+
+    fn pickups(&mut self) -> Vec<Pickup> {
+        let world = self.app.world_mut();
+        world.query::<&Pickup>().iter(world).copied().collect()
+    }
+
+    fn has_entity(&self, entity: Entity) -> bool {
+        self.app.world().get_entity(entity).is_ok()
+    }
+
+    fn zombie_health(&self, entity: Entity) -> u8 {
+        self.app.world().get::<Zombie>(entity).unwrap().health
     }
 
     fn zombies(&mut self) -> Vec<(Entity, Vec3)> {
@@ -308,11 +356,11 @@ fn camera_stays_behind_left_shoulder_and_zoom_tracks_buttons_and_trigger_thresho
     assert!(arena.inputs().pressed(&Action::Zoom));
     assert_ne!(arena.pose().rotation, Quat::IDENTITY);
     let pose = arena.pose();
-    let normal = camera_pose(&pose, false);
-    let zoom = camera_pose(&pose, true);
+    let normal = arena.camera(false);
+    let zoom = arena.camera(true);
     for camera in [normal, zoom] {
         let local = pose.rotation.inverse() * (camera.translation - pose.translation);
-        assert!(local.x < 0.0 && local.y > 0.0 && local.z > 0.0);
+        assert!(local.x < 0.0 && local.y > BODY.y && local.z > 0.0);
         assert!(camera.forward().dot(*pose.forward()) > 0.99);
     }
     assert!(
@@ -324,38 +372,63 @@ fn camera_stays_behind_left_shoulder_and_zoom_tracks_buttons_and_trigger_thresho
 }
 
 #[test]
-fn one_shot_kills_the_first_target_and_replaces_it_beyond_fog() {
+fn mouse_and_right_stick_pitch_the_camera_without_tilting_the_player() {
+    let mut arena = Arena::new(0);
+    let initial = arena.camera(false);
+    arena.mouse_motion(Vec2::new(0.0, -70.0));
+    arena.step(1);
+    let up = arena.camera(false);
+    assert!(up.forward().y > 0.0);
+    assert_eq!(up.translation, initial.translation);
+    assert_eq!(arena.pose().rotation, Quat::IDENTITY);
+
+    arena.axis(GamepadAxis::RightStickY, -1.0);
+    arena.step(20);
+    let down = arena.camera(true);
+    assert!(down.forward().y < 0.0);
+    arena.step(150);
+    assert!(arena.camera(false).forward().y > -1.0);
+    assert_eq!(arena.pose().rotation, Quat::IDENTITY);
+    arena.mouse(MouseButton::Left, true);
+    arena.step(1);
+    near(arena.shots()[0].end.y, 0.0, 0.0001);
+}
+
+#[test]
+fn body_hits_take_three_shots_and_only_the_first_zombie_is_hit() {
     let mut arena = Arena::new(0);
     let first = arena.add_zombie(Vec3::new(-1.02, 0.0, -7.0));
     let second = arena.add_zombie(Vec3::new(-1.02, 0.0, -12.0));
     let outside_aim = arena.add_zombie(Vec3::new(3.5, 0.0, -9.0));
-    arena.app.world_mut().resource_mut::<Horde>().target = 3;
+    arena.set_horde(3);
+    assert_eq!(
+        arena.app.world().get::<Zombie>(first).unwrap().health,
+        ZOMBIE_HEALTH
+    );
 
+    arena.aim_at_height(Vec3::new(
+        -1.02,
+        ZOMBIE_BODY.y * (CRITICAL_HIT_HEIGHT - 0.03),
+        -7.0,
+    ));
     arena.mouse(MouseButton::Left, true);
     arena.step(1);
-    assert_eq!(arena.player().kills, 1);
-    let remaining = arena.zombies();
-    assert_eq!(remaining.len(), 3);
-    assert!(!remaining.iter().any(|(entity, _)| *entity == first));
-    assert!(remaining.iter().any(|(entity, _)| *entity == second));
-    assert!(remaining.iter().any(|(entity, _)| *entity == outside_aim));
-    let camera = camera_pose(&arena.pose(), false);
-    assert!(
-        remaining
-            .iter()
-            .any(|(_, position)| camera.translation.distance(*position) > FOG_END + BODY.y)
-    );
+    assert_eq!(arena.app.world().get::<Zombie>(first).unwrap().health, 2);
+    assert_eq!(arena.player().kills, 0);
+    assert!(arena.pickups().is_empty());
     let shot = arena.shots().pop().unwrap();
     assert_eq!(shot.muzzle.x, GUN_OFFSET.x);
     assert!(shot.end.z < -6.0 && shot.end.z > -8.0);
 
     arena.step(5);
-    assert_eq!(arena.player().kills, 1);
+    assert_eq!(arena.app.world().get::<Zombie>(first).unwrap().health, 2);
     arena.mouse(MouseButton::Left, false);
     arena.step(1);
     arena.keyboard(KeyCode::ShiftRight, true);
     arena.step(1);
-    assert_eq!(arena.player().kills, 2);
+    assert_eq!(arena.app.world().get::<Zombie>(first).unwrap().health, 1);
+    assert_eq!(arena.player().kills, 0);
+
     arena.keyboard(KeyCode::ShiftRight, false);
     arena.axis(GamepadAxis::RightZ, 0.4);
     arena.step(1);
@@ -363,18 +436,83 @@ fn one_shot_kills_the_first_target_and_replaces_it_beyond_fog() {
     arena.axis(GamepadAxis::RightZ, 0.8);
     arena.step(1);
     assert!(arena.inputs().just_pressed(&Action::Shoot));
-    assert_eq!(arena.player().kills, 2);
-    assert_eq!(arena.shots().len(), 2);
+    assert_eq!(arena.player().kills, 1);
+    assert!(arena.app.world().get_entity(first).is_err());
+    assert_eq!(
+        arena.app.world().get::<Zombie>(second).unwrap().health,
+        ZOMBIE_HEALTH
+    );
+    assert_eq!(
+        arena.app.world().get::<Zombie>(outside_aim).unwrap().health,
+        ZOMBIE_HEALTH
+    );
+    let remaining = arena.zombies();
+    assert_eq!(remaining.len(), 3);
+    assert_eq!(arena.pickups().len(), 1);
+    let camera = arena.camera(false);
+    assert!(
+        remaining
+            .iter()
+            .any(|(_, position)| camera.translation.distance(*position) > FOG_END + BODY.y)
+    );
+}
+
+#[test]
+fn a_critical_hit_kills_in_one_shot_and_the_damage_number_rises_then_falls() {
+    let mut arena = Arena::new(0);
+    let position = Vec3::new(-1.02, 0.0, -10.0);
+    let zombie = arena.add_zombie(position);
+    arena.set_horde(1);
+    arena.aim_at_height(position + Vec3::Y * ZOMBIE_BODY.y * (CRITICAL_HIT_HEIGHT + 0.06));
+
+    arena.mouse(MouseButton::Left, true);
+    arena.step(1);
+    let shot = arena.shots().pop().unwrap();
+    assert!(shot.end.y >= ZOMBIE_BODY.y * CRITICAL_HIT_HEIGHT && shot.end.y <= ZOMBIE_BODY.y);
+    assert!(arena.app.world().get_entity(zombie).is_err());
+    assert_eq!(arena.app.world().resource::<Horde>().target, 2);
+    let world = arena.app.world_mut();
+    let (indicator, damage) = world
+        .query::<(Entity, &FloatingIndicator)>()
+        .single(world)
+        .unwrap();
+    assert_eq!(damage.amount, 3);
+    let start = damage.position.y;
+
+    arena.step(10);
+    assert!(
+        arena
+            .app
+            .world()
+            .get::<FloatingIndicator>(indicator)
+            .unwrap()
+            .position
+            .y
+            > start
+    );
+    arena.step(40);
+    let falling = arena
+        .app
+        .world()
+        .get::<FloatingIndicator>(indicator)
+        .unwrap()
+        .position
+        .y;
+    assert!(falling < start && falling > 0.0);
+    arena.step(50);
+    assert!(arena.app.world().get_entity(indicator).is_err());
 }
 
 #[test]
 fn zombies_chase_and_each_ticks_contact_damage_until_death_and_restart() {
     let mut arena = Arena::new(0);
-    arena.app.world_mut().resource_mut::<Horde>().target = 2;
+    arena.set_horde(2);
     let follower = arena.add_zombie(Vec3::new(0.0, 0.0, -3.0));
     arena.add_zombie(Vec3::ZERO);
+    arena.step(1);
+    assert_eq!(arena.player().health, 90);
     arena.step(99);
-    assert_eq!(arena.player().health, MAX_HEALTH);
+    assert_eq!(arena.player().health, 90);
     assert!(
         arena
             .app
@@ -386,11 +524,11 @@ fn zombies_chase_and_each_ticks_contact_damage_until_death_and_restart() {
             > -3.0
     );
     arena.step(1);
-    assert_eq!(arena.player().health, 90);
-    arena.step(110);
+    assert_eq!(arena.player().health, 80);
+    arena.step(9);
     assert_eq!(arena.player().health, 70);
 
-    // Break both contacts and verify that a fresh contact must last a second.
+    // Briefly leaving contact preserves each zombie's cooldown.
     arena
         .app
         .world_mut()
@@ -406,9 +544,9 @@ fn zombies_chase_and_each_ticks_contact_damage_until_death_and_restart() {
         .unwrap()
         .translation
         .y = 0.0;
-    arena.step(99);
-    assert_eq!(arena.player().health, 70);
     arena.step(1);
+    assert_eq!(arena.player().health, 70);
+    arena.step(98);
     assert_eq!(arena.player().health, 50);
     arena.step(300);
     assert_eq!(arena.player().health, 0);
@@ -425,6 +563,27 @@ fn zombies_chase_and_each_ticks_contact_damage_until_death_and_restart() {
             .iter()
             .all(|(_, pose)| pose.length() >= 10.0)
     );
+}
+
+#[test]
+fn overlapping_zombies_separate_and_stay_separated_while_chasing() {
+    let mut arena = Arena::new(0);
+    arena.set_horde(8);
+    for _ in 0..8 {
+        arena.add_zombie(Vec3::new(0.0, 0.0, -4.0));
+    }
+    for steps in [1, 50, 50, 50] {
+        arena.step(steps);
+        let zombies = arena.zombies();
+        assert_eq!(zombies.len(), 8);
+        for (index, &(_, position)) in zombies.iter().enumerate() {
+            assert_eq!(position.y, 0.0);
+            for &(_, other) in &zombies[..index] {
+                let overlap = (ZOMBIE_BODY - (position - other).abs()) / ZOMBIE_BODY;
+                assert!(overlap.x <= 0.80001 || overlap.z <= 0.80001);
+            }
+        }
+    }
 }
 
 #[test]
@@ -455,7 +614,9 @@ fn horde_advances_at_its_kill_goal_and_resets_the_kill_counter() {
     assert_eq!(Horde::default().target, 1);
     let mut arena = Arena::new(1);
     assert_eq!(arena.zombies().len(), 1);
-    for (wave, kill, next_wave, remaining_kills) in [(1, 1, 2, 0), (2, 1, 2, 1), (2, 2, 3, 0)] {
+    for (wave, next_wave, remaining_kills) in
+        [(1, 2, 0), (2, 3, 0), (3, 4, 0), (4, 4, 1), (4, 5, 0)]
+    {
         let current = arena.zombies();
         assert_eq!(current.len(), wave);
         // Bring exactly one of the current wave's zombies into the reticle.
@@ -466,17 +627,18 @@ fn horde_advances_at_its_kill_goal_and_resets_the_kill_counter() {
             .get_mut::<Transform>(target)
             .unwrap()
             .translation = Vec3::new(-1.02, 0.0, -9.0);
+        arena.aim_at_height(Vec3::new(
+            -1.02,
+            ZOMBIE_BODY.y * (CRITICAL_HIT_HEIGHT + 0.06),
+            -9.0,
+        ));
         arena.mouse(MouseButton::Left, true);
         arena.step(1);
         assert!(arena.app.world().get_entity(target).is_err());
-        assert_eq!(
-            arena.player().kills,
-            remaining_kills,
-            "wave {wave}, kill {kill}"
-        );
+        assert_eq!(arena.player().kills, remaining_kills, "wave {wave}");
         assert_eq!(arena.app.world().resource::<Horde>().target, next_wave);
         assert_eq!(arena.zombies().len(), next_wave);
-        let camera = camera_pose(&arena.pose(), false);
+        let camera = arena.camera(false);
         assert!(
             arena
                 .zombies()
@@ -493,6 +655,7 @@ fn count_cheats_require_eight_new_presses_and_work_on_keyboard_and_controller() 
     use GamepadButton as Pad;
     use KeyCode as Key;
     let mut arena = Arena::new(1);
+    let goal = |arena: &Arena| arena.app.world().resource::<Horde>().next;
     let more = [
         Key::ArrowUp,
         Key::ArrowUp,
@@ -505,13 +668,13 @@ fn count_cheats_require_eight_new_presses_and_work_on_keyboard_and_controller() 
     ];
     arena.keyboard(more[0], true);
     arena.step(25);
-    assert_eq!(arena.zombies().len(), 1);
+    assert_eq!(goal(&arena), 1);
     arena.keyboard(more[0], false);
     arena.step(1);
     for (index, key) in more.into_iter().enumerate().skip(1) {
         arena.keyboard(key, true);
         arena.step(1);
-        assert_eq!(arena.zombies().len(), if index == 7 { 2 } else { 1 });
+        assert_eq!(goal(&arena), if index == 7 { 2 } else { 1 });
         arena.keyboard(key, false);
         arena.step(1);
     }
@@ -537,7 +700,7 @@ fn count_cheats_require_eight_new_presses_and_work_on_keyboard_and_controller() 
         arena.pad(button, false);
         arena.step(1);
     }
-    assert_eq!(arena.zombies().len(), 2);
+    assert_eq!(goal(&arena), 2);
 
     // Clear any partial sequence and verify the complete code and minimum count.
     arena.step(95);
@@ -548,8 +711,9 @@ fn count_cheats_require_eight_new_presses_and_work_on_keyboard_and_controller() 
             arena.pad(button, false);
             arena.step(1);
         }
-        assert_eq!(arena.zombies().len(), 1);
+        assert_eq!(goal(&arena), 1);
     }
+    assert_eq!(arena.zombies().len(), 1);
 }
 
 #[test]
@@ -587,7 +751,7 @@ fn held_scout_routes_movement_and_its_release_credits_every_nearby_zombie() {
     let near_one = arena.add_zombie(center);
     let near_two = arena.add_zombie(center + Vec3::X * (BLAST_RADIUS - 0.1));
     let far = arena.add_zombie(center + Vec3::Z * (BLAST_RADIUS + 0.1));
-    arena.app.world_mut().resource_mut::<Horde>().target = 3;
+    arena.set_horde(3);
     arena
         .app
         .world_mut()
@@ -617,6 +781,7 @@ fn held_scout_routes_movement_and_its_release_credits_every_nearby_zombie() {
     assert_eq!(blasts[0].center, center);
     assert_eq!(arena.player().kills, 1);
     assert_eq!(arena.zombies().len(), 4);
+    assert_eq!(arena.pickups().len(), 2);
     arena.step(3);
     assert!(
         arena
@@ -869,4 +1034,181 @@ fn pausing_saves_the_completed_recorded_steps_and_stops_a_playing_ghost() {
     assert!(ghost_pose(&mut arena).is_some());
     tap(&mut arena, KeyCode::Escape);
     assert!(ghost_pose(&mut arena).is_none());
+}
+
+#[test]
+fn missed_shots_spend_ammo_and_an_empty_gun_cannot_shoot() {
+    let mut arena = Arena::new(0);
+    assert_eq!(arena.player().ammo, STARTING_AMMO);
+    for remaining in (0..STARTING_AMMO).rev() {
+        arena.mouse(MouseButton::Left, true);
+        arena.step(1);
+        assert_eq!(arena.player().ammo, remaining);
+        assert_eq!(arena.shots().len(), 1);
+        arena.mouse(MouseButton::Left, false);
+        arena.step(1);
+    }
+    arena.mouse(MouseButton::Left, true);
+    arena.step(1);
+    assert_eq!(arena.player().ammo, 0);
+    assert!(arena.shots().is_empty());
+    arena.keyboard(KeyCode::Enter, true);
+    arena.step(1);
+    assert_eq!(arena.player().ammo, STARTING_AMMO);
+}
+
+#[test]
+fn an_empty_gun_can_smack_for_one_with_a_full_cooldown() {
+    let mut arena = Arena::new(0);
+    let near = arena.add_zombie(Vec3::new(0.0, 0.0, -1.5));
+    let behind = arena.add_zombie(Vec3::new(0.0, 0.0, 1.25));
+    let far = arena.add_zombie(Vec3::new(0.0, 0.0, -9.0));
+    arena.set_horde(3);
+    arena
+        .app
+        .world_mut()
+        .get_mut::<Player>(arena.player)
+        .unwrap()
+        .ammo = 0;
+
+    arena.keyboard(KeyCode::KeyF, true);
+    arena.step(1);
+    assert_eq!(arena.zombie_health(near), 2);
+    assert_eq!(arena.zombie_health(behind), 3);
+    assert_eq!(arena.zombie_health(far), 3);
+    assert_eq!(arena.player().smack_remaining, SMACK_COOLDOWN);
+
+    arena.keyboard(KeyCode::KeyF, false);
+    arena.step(147);
+    arena.keyboard(KeyCode::KeyF, true);
+    arena.step(1);
+    assert_eq!(arena.zombie_health(near), 2);
+    assert_eq!(arena.player().smack_remaining, Duration::from_millis(20));
+    arena.keyboard(KeyCode::KeyF, false);
+    arena.step(1);
+    arena.pad(GamepadButton::West, true);
+    arena.step(1);
+    assert_eq!(arena.zombie_health(near), 1);
+    assert_eq!(arena.player().smack_remaining, SMACK_COOLDOWN);
+    assert_eq!(arena.player().ammo, 0);
+
+    arena.pad(GamepadButton::West, false);
+    arena.step(149);
+    arena.keyboard(KeyCode::KeyF, true);
+    arena.step(1);
+    assert!(!arena.has_entity(near));
+    assert!(arena.has_entity(behind) && arena.has_entity(far));
+    assert_eq!(arena.player().kills, 1);
+    assert_eq!(arena.pickups().len(), 1);
+}
+
+#[test]
+fn loot_rolls_have_the_requested_conditional_odds() {
+    let mut counts = [0; 4];
+    for roll in 0..LOOT_OUTCOMES {
+        let index = match Pickup::from_roll(roll) {
+            Pickup::Ammo(1) => 0,
+            Pickup::Ammo(3) => 1,
+            Pickup::Health(5) => 2,
+            Pickup::Health(10) => 3,
+            pickup => panic!("Unexpected loot {pickup:?}"),
+        };
+        counts[index] += 1;
+    }
+    assert_eq!(counts, [1615, 285, 95, 5]);
+}
+
+#[test]
+fn ammo_requires_a_fresh_pickup_press_while_aimed_and_in_range() {
+    let mut arena = Arena::new(0);
+    let near_pos = Vec3::new(-1.02, PICKUP_SIZE * 0.5, -1.9);
+    let far_pos = Vec3::new(-1.02, PICKUP_SIZE * 0.5, -6.0);
+    let ammo = arena.add_pickup(Pickup::Ammo(3), near_pos);
+    let far = arena.add_pickup(Pickup::Ammo(1), far_pos);
+
+    arena.keyboard(KeyCode::KeyE, true);
+    arena.step(1);
+    assert!(arena.has_entity(ammo));
+    arena.keyboard(KeyCode::KeyE, false);
+    arena.aim_at_height(far_pos);
+    arena.keyboard(KeyCode::KeyE, true);
+    arena.step(1);
+    assert!(arena.has_entity(far));
+    assert_eq!(arena.app.world().resource::<AimedPickup>().0, None);
+
+    arena.aim_at_height(near_pos);
+    assert_eq!(
+        arena.app.world().resource::<AimedPickup>().0,
+        Some(Pickup::Ammo(3))
+    );
+    assert_eq!(arena.player().ammo, STARTING_AMMO);
+    assert!(arena.has_entity(ammo));
+    arena.keyboard(KeyCode::KeyE, false);
+    arena.step(1);
+    arena.pad(GamepadButton::North, true);
+    arena.step(1);
+    assert_eq!(arena.player().ammo, STARTING_AMMO + 3);
+    assert!(!arena.has_entity(ammo));
+    assert!(arena.has_entity(far));
+
+    let world = arena.app.world_mut();
+    let indicator = world.query::<&FloatingIndicator>().single(world).unwrap();
+    assert_eq!((indicator.kind, indicator.amount), (IndicatorKind::Ammo, 3));
+}
+
+#[test]
+fn a_zombie_in_the_way_does_not_block_aimed_pickups() {
+    let mut arena = Arena::new(0);
+    let position = Vec3::new(-1.02, PICKUP_SIZE * 0.5, -2.0);
+    let ammo = arena.add_pickup(Pickup::Ammo(1), position);
+    let zombie = arena.add_zombie(Vec3::new(-1.02, 0.0, 0.0));
+    arena.set_horde(1);
+    arena.aim_at_height(position);
+    assert_eq!(
+        arena.app.world().resource::<AimedPickup>().0,
+        Some(Pickup::Ammo(1))
+    );
+
+    arena.keyboard(KeyCode::KeyE, true);
+    arena.step(1);
+    assert_eq!(arena.player().ammo, STARTING_AMMO + 1);
+    assert!(!arena.has_entity(ammo));
+    assert_eq!(arena.zombie_health(zombie), ZOMBIE_HEALTH);
+}
+
+#[test]
+fn health_pickups_heal_by_their_roll_and_cap_at_full_health() {
+    for (before, percent, after, gained) in [
+        (80, 5, 85, 5),
+        (80, 10, 90, 10),
+        (98, 10, 100, 2),
+        (100, 5, 100, 0),
+    ] {
+        let mut arena = Arena::new(0);
+        arena
+            .app
+            .world_mut()
+            .get_mut::<Player>(arena.player)
+            .unwrap()
+            .health = before;
+        let position = Vec3::new(-1.02, PICKUP_SIZE * 0.5, -2.0);
+        let pickup = arena.add_pickup(Pickup::Health(percent), position);
+        arena.aim_at_height(position);
+        arena.keyboard(KeyCode::KeyE, true);
+        arena.step(1);
+        assert_eq!(arena.player().health, after);
+        assert_eq!(arena.has_entity(pickup), gained == 0);
+
+        let world = arena.app.world_mut();
+        let indicators: Vec<_> = world
+            .query::<&FloatingIndicator>()
+            .iter(world)
+            .map(|indicator| (indicator.kind, indicator.amount))
+            .collect();
+        if gained == 0 {
+            assert!(indicators.is_empty());
+        } else {
+            assert_eq!(indicators, [(IndicatorKind::Health, gained)]);
+        }
+    }
 }

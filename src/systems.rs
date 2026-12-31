@@ -426,7 +426,7 @@ impl Above<'_> {
         ) || axis
             .guard
             .as_ref()
-            .is_some_and(|guard| self.hides(guard.priority(), guard.bindings().iter().chain([end])))
+            .is_some_and(|guard| self.hides(guard.priority(), axis.chord(end)))
     }
 
     /// Whether they turn off all ends of this axis.
@@ -565,7 +565,7 @@ impl AxisRoutes {
                     }
                 })
         };
-        let button_clash_priority = |guard: &crate::button::ButtonChord| {
+        let button_clash_priority = |axis: &AxisBinding, guard: &crate::button::ButtonChord| {
             if clash.clash_strategy().is_disabled() {
                 return 0;
             }
@@ -581,7 +581,7 @@ impl AxisRoutes {
                 .filter_map(|binding| match binding {
                     ButtonBinding::Chord(chord)
                         if chord.priority() == guard.priority()
-                            && chord.len() > guard.len() + 1
+                            && chord.len() > axis.guard_len() + 1
                             && chord
                                 .kinds()
                                 .iter()
@@ -607,21 +607,18 @@ impl AxisRoutes {
                 {
                     continue;
                 }
-                let Some(guard) = binding
-                    .guard
-                    .as_ref()
-                    .filter(|guard| {
-                        above.allows_chord(guard)
-                            && handler.chord_held(guard)
-                            && button_clash_priority(guard) == 0
-                    })
-                    .filter(|_| !above.hides_axis(binding))
-                else {
+                let routed = binding.guard.as_ref().is_some_and(|guard| {
+                    above.allows_chord(guard)
+                        && handler.chord_held(guard)
+                        && button_clash_priority(binding, guard) == 0
+                        && !above.hides_axis(binding)
+                });
+                if !routed {
                     continue;
-                };
+                }
                 for kind in binding.axis_kinds() {
                     let priority = routes.priority.entry(kind).or_default();
-                    *priority = (*priority).max(guard.len());
+                    *priority = (*priority).max(binding.guard_len());
                 }
             }
             if axes().any(|binding| {
@@ -659,7 +656,7 @@ impl AxisRoutes {
                     if moving && !clash.clash_strategy().is_disabled() {
                         for kind in guard.kinds() {
                             let length = routes.guards.entry(kind.clone()).or_default();
-                            *length = (*length).max(guard.len() + 1);
+                            *length = (*length).max(binding.guard_len() + 1);
                         }
                     }
                 }
@@ -681,7 +678,7 @@ impl AxisRoutes {
             handler.chord_held(guard)
                 && binding
                     .axis_kinds()
-                    .all(|kind| self.priority.get(&kind) == Some(&guard.len()))
+                    .all(|kind| self.priority.get(&kind) == Some(&binding.guard_len()))
         } else {
             binding.axis_kinds().all(|kind| {
                 !self.priority.contains_key(&kind) && !handler.wait_for_center.contains(&kind)
@@ -716,11 +713,11 @@ impl<K: Send + Sync + 'static> AxisGather<'_, K> {
                 continue;
             }
             // A guarded axis is read past the clashes, so a longer chord has to be looked for.
-            if let (Some(guard), AxisBindingKind::Buttons { .. }) = (&binding.guard, binding.kind())
+            if let (Some(_), AxisBindingKind::Buttons { .. }) = (&binding.guard, binding.kind())
                 && !self.clash.clash_strategy().is_disabled()
                 && self
                     .handler
-                    .outranked(binding.input_kinds().into_iter(), guard.len() + 1)
+                    .outranked(binding.input_kinds().into_iter(), binding.guard_len() + 1)
             {
                 continue;
             }

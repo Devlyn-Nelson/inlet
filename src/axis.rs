@@ -363,10 +363,37 @@ impl AxisBinding {
     /// is held is LB + X, and hides shorter bindings on both like any other chord.
     /// The guard's priority applies to the whole binding. An ordered guard
     /// requires its own buttons in order before the axis can contribute.
+    ///
+    /// A guard that contains the button of an end is the whole chord of that end. Use it to
+    /// require an order that includes the end: with [`ButtonChord::ordered`] of LB and X
+    /// around an end on X, X must be pressed while LB is held.
     pub fn while_held(mut self, chord: ButtonChord) -> Self {
         self.guard = Some(chord);
         self
     }
+    /// The buttons of the chord on one end of this axis: those of the guard and `end` itself.
+    pub(crate) fn chord<'a>(
+        &'a self,
+        end: &'a ButtonBindingKind,
+    ) -> impl Iterator<Item = &'a ButtonBindingKind> + Clone {
+        let guard = self.guard.as_ref().map_or(&[][..], ButtonChord::bindings);
+        let end = Some(end).filter(|end| !guard.contains(end));
+        guard.iter().chain(end)
+    }
+
+    /// How many buttons the guard holds besides an end of this axis.
+    pub(crate) fn guard_len(&self) -> usize {
+        let guard = self.guard.as_ref().map_or(&[][..], ButtonChord::bindings);
+        let is_end = |button: &&ButtonBindingKind| match &self.kind {
+            AxisBindingKind::Buttons { plus, minus } => [plus, minus]
+                .into_iter()
+                .flatten()
+                .any(|end| end == *button),
+            AxisBindingKind::Single(_) => false,
+        };
+        guard.iter().filter(|button| !is_end(button)).count()
+    }
+
     /// The buttons that must be held for this axis, as set by [`Self::while_held`].
     pub fn guard(&self) -> Option<&ButtonChord> {
         self.guard.as_ref()

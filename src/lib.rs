@@ -447,7 +447,8 @@
 //! A pair of buttons can be guarded too, which makes chords of its ends:
 //! `AxisBinding::buttons_optional(Some(x), None).while_held(lb)` is +1 for
 //! LB + X. Like any chord it hides what X does alone, in every map of the
-//! player.
+//! player. For an order that includes X, give `while_held` the whole chord,
+//! `ButtonChord::ordered` of LB and X.
 //!
 //! Use `ActionBinding::mode_switch` when the HUD or camera should respond
 //! to the guard itself, even at a standstill. The mode switch reports
@@ -808,7 +809,9 @@
 //! Hold A, S, and D to compare it with the longer chord.
 //!
 //! Run `cargo demo zombies` for a third-person arena.
-//! Move with WASD or the left stick and aim with the mouse or right stick.
+//! The camera sits just above the player and behind their left shoulder.
+//! Move with WASD or the left stick. Aim left, right, up, or down with the
+//! mouse or right stick.
 //! Tap Space or the south button for a jump, hold it for one second for a high
 //! jump, and tap it again in the air for a double jump. Press Jump within
 //! 350 ms of a successful dash for a diagonal jump.
@@ -818,11 +821,29 @@
 //! click, Right Shift, or the right trigger. Hold right click or the left
 //! trigger to zoom. Enter or Start restarts the arena.
 //!
+//! Zombies have 3 health. A body shot deals 1 damage, and a critical hit to
+//! the top of the zombie deals 3. You start with 9 rounds, and every shot
+//! spends one round. Press F or West to smack the closest zombie in front of
+//! you for 1 damage. The smack uses no ammo and takes 1.5 seconds to recharge,
+//! so it can finish off a nearby zombie when you're low on rounds.
+//! Each zombie deals 10 damage as soon as it touches you and can hit again
+//! after one second. Briefly breaking contact leaves its cooldown running.
+//! Zombies can crowd together, with up to 80% horizontal footprint overlap.
+//!
+//! Every kill drops a box. Orange ammo boxes make up 95% of drops and give
+//! 1 round, with a 15% chance of giving 3. Green health boxes make up 5% of
+//! drops and restore 5% of maximum health, with a 5% chance of restoring 10%.
+//! Aim at a box within 3 units and press E or North to collect it, even if a
+//! zombie is in the way. Leave health boxes for later when you're already at
+//! full health. Ammo pickups show an orange `+1` or `+3`. Pickup and damage
+//! numbers rise, then fall and disappear below the floor.
+//!
 //! The horde starts at one. Each kill brings in a replacement beyond the fog.
-//! When kills reach the current horde size, the horde grows by one and the kill
-//! counter resets. Press Escape or Select to pause and view the horde cheats.
-//! Enter either code with the arrow keys or D-pad, with at most 900 ms
-//! between presses.
+//! When you reach the wave's kill goal, the horde grows by one and the kill
+//! counter resets. The goal starts at one and increases as the horde reaches
+//! 4, 8, 16, and so on. Press Escape or Select to pause and view the horde
+//! cheats, which adjust the current kill goal. Enter either code with the
+//! arrow keys or D-pad, with at most 900 ms between presses.
 //!
 //! - More zombies — ↑ ↑ → ↓ ← ↓ → ↑
 //! - Fewer zombies — ↓ ↓ ← ↑ → ↑ ← ↓

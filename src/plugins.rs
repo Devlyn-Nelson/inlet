@@ -200,8 +200,13 @@ fn expect_chords<K: InputKey + Send + Sync + 'static>(
                     (&axis.guard, axis.kind())
                 {
                     for end in [plus, minus].into_iter().flatten() {
-                        let buttons = guard.bindings().iter().chain([end]);
-                        claims.expect_chord(**player, own, layer, guard.priority(), buttons);
+                        claims.expect_chord(
+                            **player,
+                            own,
+                            layer,
+                            guard.priority(),
+                            axis.chord(end),
+                        );
                     }
                 }
             }
@@ -261,13 +266,11 @@ fn claim_context<K: InputKey + Send + Sync + 'static>(
                         }
                         AxisBindingKind::Buttons { plus, minus } => {
                             for end in [plus, minus].into_iter().flatten().filter(|end| held(end)) {
-                                let buttons =
-                                    guard.into_iter().flat_map(|g| g.bindings()).chain([end]);
                                 if !claims.hides(
                                     **player,
                                     layer.rank,
                                     guard.map_or(1, |g| g.priority()),
-                                    buttons,
+                                    axis.chord(end),
                                 ) && (guard.is_some() || layer.overrides)
                                 {
                                     claims.candidate(
@@ -275,7 +278,7 @@ fn claim_context<K: InputKey + Send + Sync + 'static>(
                                         layer,
                                         None,
                                         guard,
-                                        kinds().chain([end.kind()]).collect(),
+                                        axis.chord(end).map(ButtonBindingKind::kind).collect(),
                                         false,
                                     );
                                 }
